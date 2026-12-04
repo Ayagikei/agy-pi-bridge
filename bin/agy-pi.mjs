@@ -49,7 +49,7 @@ async function wait(ids,options,dir,info,get){
   }finally{abort.abort();for(const w of watchers)w.close();}
 }
 async function main(){
-  const strings=['state-dir','mode','timeout','role','cwd','prompt','prompt-file','session-id','device','model','thinking','reason','sync-wait-sec','provider','query'];
+  const strings=['state-dir','mode','timeout','role','cwd','prompt','prompt-file','session-id','resume-run','device','model','thinking','reason','sync-wait-sec','provider','query'];
   const {values:o,positionals:[cmd,...ids]}=parseArgs({allowPositionals:true,options:{...Object.fromEntries(strings.map(k=>[k,{type:'string'}])),json:{type:'boolean'},'stall-exit':{type:'boolean'},'no-stall-exit':{type:'boolean'}}});
   const dir=getSharedStateDir(process.env,o['state-dir']),info=await readLiveBridgeInfo(process.env,dir);
   let manager;const local=()=>manager ??= new PiRunManager({stateDir:dir});
@@ -57,7 +57,7 @@ async function main(){
   const get=async id=>{let r;if(info){try{r=(await remote('runs/'+encodeURIComponent(id))).run;}catch(e){if(e.status)throw e;}}r??=local().getRun(id);if(!r)throw Error(`Unknown run: ${id}`);return r;};
   if(cmd==='wait')return wait(ids,o,dir,info,get);
   if(cmd==='run'){
-    const p={role:o.role,cwd:o.cwd || process.cwd(),prompt:o['prompt-file']?readFileSync(o['prompt-file'],'utf8'):o.prompt,mode:o.mode,sessionId:o['session-id'],deviceSerial:o.device,model:o.model,thinking:o.thinking,syncWaitSec:o['sync-wait-sec']===undefined?undefined:Number(o['sync-wait-sec'])};
+    const p={role:o.role,cwd:o.cwd || (o['resume-run']?undefined:process.cwd()),prompt:o['prompt-file']?readFileSync(o['prompt-file'],'utf8'):o.prompt,mode:o.mode,sessionId:o['session-id'],resumeRunId:o['resume-run'],deviceSerial:o.device,model:o.model,thinking:o.thinking,syncWaitSec:o['sync-wait-sec']===undefined?undefined:Number(o['sync-wait-sec'])};
     const data=info?await remote('runs/start',p):await background(p,dir);
     console.log(o.json?JSON.stringify(data):formatRunSummaryText(data.run,{waitCmd:data.waitCommand}));return data.run.status==='failed'?1:0;
   }

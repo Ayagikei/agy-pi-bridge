@@ -4,7 +4,8 @@ When `agy-pi-bridge` is enabled, prefer its MCP tools (`agy-pi-bridge_bridge`) o
 
 ## MCP Tools
 
-- `pi_run`: Dispatch a scoped Pi role (`role`, `cwd`, `prompt`, optional `mode: "auto"|"sync"|"async"`, `syncWaitSec <= 140`, `sessionId`, `whitelist`, `deviceSerial`, `model`, `thinking`).
+- `pi_run`: Dispatch a scoped Pi role (`role`, `cwd`, `prompt`, optional `mode: "auto"|"sync"|"async"`, `syncWaitSec <= 140`, `sessionId`, `resumeRunId`, `whitelist`, `deviceSerial`, `model`, `thinking`).
+  - To continue a finished or cancelled persistent run without re-specifying fields, pass `resumeRunId` + the follow-up `prompt` (automatically inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, and `thinking`).
   - Short exploration or routine reviews (<2 min): use `mode: "auto"` (returns the structured result in 1 turn if finished within `syncWaitSec`, or degrades gracefully to `status: "running"` with `runId` and `waitCommand`).
   - Long implementation, deep review, or device acceptance (>2 min): use `mode: "async"` and attach the returned `waitCommand` via a background `run_command` (`WaitMsBeforeAsync: 500`) for zero-polling Reactive Wakeup instead of manual `schedule` polling or `ps`/`tail` checks.
 - `pi_batch_run`: Launch multiple independent roles in parallel (automatically enforces `deviceSerial` exclusivity) and wait via one combined `waitCommand`.
@@ -25,5 +26,5 @@ When `agy-pi-bridge` is enabled, prefer its MCP tools (`agy-pi-bridge_bridge`) o
 ## Guardrails
 
 - Keep UI/visual/creative implementation in Antigravity rather than Pi logic workers.
-- `agy-pi wait` exit codes: `0` = completed, `1` = failed, `124` = `stalled` liveness alert (process kept alive for your decision), `130` = cancelled.
+- `agy-pi wait` exit codes: `0` = completed, `1` = failed, `124` = `stalled` liveness alert (process kept alive; output already includes recent tools and process-tree diagnostics for immediate decision), `130` = cancelled.
 - Surface `[Pi Bridge](sidecar://agy-pi-bridge/bridge/)` when the user wants to monitor live runs or visually edit roles in Roles Studio.

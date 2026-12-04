@@ -175,7 +175,7 @@ git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins
 
 | 工具 | 作用 |
 | :--- | :--- |
-| `pi_run` | 派发指定角色（支持 `mode: "auto" \| "sync" \| "async"`、`syncWaitSec <= 140`、`sessionId` 续跑、`whitelist`、`deviceSerial`） |
+| `pi_run` | 派发指定角色，或传 `resumeRunId` 一键续跑已结束/已取消的持久化任务（自动继承原角色、工作区、会话与设备锁；支持 `mode: "auto" \| "sync" \| "async"`、`syncWaitSec <= 140`） |
 | `pi_batch_run` | 并发启动多个独立任务（启动前预检同设备冲突，中途失败自动回滚已启动任务） |
 | `pi_status` | 实时查看健康度（`healthy` / `busy_child` / `stalled`）、轮次、工具数、耗时与子进程状态 |
 | `pi_result` | 按区块（`summary` / `full_excerpt` / `errors` / `timeline`）拉取 `<= 7.5 KB` 摘要及完整落盘路径 |
@@ -190,6 +190,7 @@ node bin/agy-pi.mjs wait <runId...> [--mode all|any] [--no-stall-exit]
 
 # 终端直接派发、查看状态或取消
 node bin/agy-pi.mjs run --role review_routine --cwd /path/to/repo --prompt "审查当前 git diff"
+node bin/agy-pi.mjs run --resume-run <runId> --prompt "修复 P1-1 并复跑单测"
 node bin/agy-pi.mjs status [runId]
 node bin/agy-pi.mjs cancel <runId>
 

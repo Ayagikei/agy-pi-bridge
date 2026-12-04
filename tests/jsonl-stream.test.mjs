@@ -22,3 +22,25 @@ test('summaries preserve evidence paths within UTF-8 byte budget and deduplicate
   const dup=formatRunSummaryText({runId:'r1',role:'review_routine',status:'failed',health:'ended',startedAt:Date.now(),resultPath:'/a/r.md',eventsPath:'/a/e.jsonl',error:'boom',excerpt:'boom'});
   assert.equal(dup.split('boom').length-1,1);
 });
+test('stalled and failed summaries include self-contained recent tools and process diagnostics',()=>{
+  const stalled=formatRunSummaryText({
+    runId:'r-stall', role:'implement_logic', model:'test/m', status:'running', health:'stalled',
+    startedAt:Date.now()-300000, lastActivityAt:Date.now()-245000, sessionId:'sess-9',
+    resultPath:'/a/r.md', eventsPath:'/a/e.jsonl',
+    processTree:{ alive:true, totalCpu:0, childCount:1, activeChildren:[] },
+    timeline:[{ toolName:'read', durationMs:12 }, { toolName:'bash', durationMs:450, isError:true }],
+  });
+  assert.match(stalled, /session=sess-9/);
+  assert.match(stalled, /Idle: \d+s since last event/);
+  assert.match(stalled, /ProcessTree: alive=true, totalCpu=0\.0%, children=1/);
+  assert.match(stalled, /Recent tools: read \(12ms\) -> bash \(450ms\) \[error\]/);
+
+  const failed=formatRunSummaryText({
+    runId:'r-fail', role:'implement_logic', status:'failed', health:'ended',
+    startedAt:Date.now()-1000, resultPath:'/a/r.md', eventsPath:'/a/e.jsonl',
+    error:'Pi exited: 1', stderrTail:'ECONNRESET upstream timeout',
+    timeline:[{ toolName:'edit', durationMs:8 }],
+  });
+  assert.match(failed, /Recent tools: edit \(8ms\)/);
+  assert.match(failed, /Stderr tail: ECONNRESET upstream timeout/);
+});

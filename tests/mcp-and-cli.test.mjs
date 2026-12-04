@@ -36,6 +36,11 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   const bad=await call('pi_batch_run',{tasks:[{...p,deviceSerial:'x'},{...p,deviceSerial:'x'}]});assert(bad.isError);assert.equal((await call('pi_status',{})).structuredContent.runs.length,1);
   await cli('wait',runId);const result=await call('pi_result',{runId,maxChars:100000});assert(!result.isError);assert(Buffer.byteLength(JSON.stringify(result))<8500);assert.match(result.content[0].text,/Verdict: pass/);
   const batch=await call('pi_batch_run',{cwd:dir,tasks:[p,p]});await cli('wait',...batch.structuredContent.runIds);assert.match(batch.structuredContent.waitCommand,/--mode all/);
+  // MCP pi_run supports resumeRunId with only prompt
+  const pers=await call('pi_run',{role:'implement_logic',cwd:dir,prompt:'round 1',mode:'sync',syncWaitSec:10});
+  assert(!pers.isError);assert.ok(pers.structuredContent.sessionId);
+  const resumed=await call('pi_run',{resumeRunId:pers.structuredContent.runId,prompt:'round 2',mode:'sync',syncWaitSec:10});
+  assert(!resumed.isError);assert.equal(resumed.structuredContent.sessionId,pers.structuredContent.sessionId);assert.equal(resumed.structuredContent.resumedFrom,pers.structuredContent.runId);
 });
 test('MCP framed request counts bytes, not Unicode code units',async t=>{
   const {dir,env}=fixture(t);const p=spawn(process.execPath,['bin/mcp-server.mjs','--state-dir='+dir],{env});const text=JSON.stringify({jsonrpc:'2.0',id:'🧪',method:'ping'});const out=[];p.stdout.on('data',c=>out.push(c));p.stdin.end(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);await once(p,'close');const [header,body]=Buffer.concat(out).toString().split('\r\n\r\n');assert.equal(header,'Content-Length: '+Buffer.byteLength(body));assert.equal(JSON.parse(body).id,'🧪');

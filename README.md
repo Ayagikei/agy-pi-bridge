@@ -172,7 +172,7 @@ Overrides are stored in `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profil
 
 | Tool | Purpose |
 | :--- | :--- |
-| `pi_run` | Run a role (`mode: "auto" \| "sync" \| "async"`, `syncWaitSec <= 140`, optional `sessionId`, `whitelist`, `deviceSerial`, `model`, `thinking`) |
+| `pi_run` | Run a role or resume a finished persistent run via `resumeRunId` (`mode: "auto" \| "sync" \| "async"`, `syncWaitSec <= 140`, optional `sessionId`, `whitelist`, `deviceSerial`, `model`, `thinking`) |
 | `pi_batch_run` | Launch multiple independent tasks concurrently (rejects duplicate `deviceSerial` before starting; rolls back cleanly on sibling conflict) |
 | `pi_status` | Live health (`healthy` / `busy_child` / `stalled`), turns, tools, elapsed time, and active subprocess info |
 | `pi_result` | Bounded (`<= 7.5 KB`) output by section (`summary` / `full_excerpt` / `errors` / `timeline`) + disk artifact paths |
@@ -187,6 +187,7 @@ node bin/agy-pi.mjs wait <runId...> [--mode all|any] [--no-stall-exit]
 
 # Launch, inspect, or cancel from terminal
 node bin/agy-pi.mjs run --role review_routine --cwd /path/to/repo --prompt "Review git diff"
+node bin/agy-pi.mjs run --resume-run <runId> --prompt "Address P1-1 and re-run tests"
 node bin/agy-pi.mjs status [runId]
 node bin/agy-pi.mjs cancel <runId>
 

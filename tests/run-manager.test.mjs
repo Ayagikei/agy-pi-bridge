@@ -77,6 +77,35 @@ test('changedFiles reports only files added or modified during the Pi run, ignor
   assert.equal(r.status,'completed');
   assert.deepEqual(r.changedFiles,['created-by-pi.txt']);
 });
+test('resumeRunId inherits role, cwd, sessionId, deviceSerial, model and rejects active or ephemeral runs',async t=>{
+  const {dir,m}=fixture(t,`const args=process.argv.slice(2);
+    if (args.at(-1).includes('stay-open')) { setInterval(()=>{}, 1000); }
+    else {
+      const sid = args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : 'none';
+      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'sid='+sid}]}}));
+    }`);
+  // Ephemeral run cannot be resumed
+  const eph=await m.startRun({role:'explore_fast',cwd:dir,prompt:'one-shot'}).completion;
+  assert.throws(()=>m.startRun({resumeRunId:eph.runId,prompt:'again'}),/no persistent sessionId/);
+
+  // Persistent run can be resumed with only resumeRunId + prompt
+  const first=await m.startRun({role:'accept_mobile',cwd:dir,prompt:'wave 1',deviceSerial:'emu-7',model:'test/model-a',thinking:'high'}).completion;
+  assert.equal(first.status,'completed');
+  assert.ok(first.sessionId);
+  const second=await m.startRun({resumeRunId:first.runId,prompt:'wave 2'}).completion;
+  assert.equal(second.status,'completed');
+  assert.equal(second.role,'accept_mobile');
+  assert.equal(second.sessionId,first.sessionId);
+  assert.equal(second.deviceSerial,'emu-7');
+  assert.equal(second.model,'test/model-a');
+  assert.equal(second.resumedFrom,first.runId);
+  assert.equal(readFileSync(second.resultPath,'utf8'),'sid='+first.sessionId);
+
+  // Active run cannot be resumed concurrently
+  const running=m.startRun({role:'implement_logic',cwd:dir,prompt:'stay-open'});
+  assert.throws(()=>m.startRun({resumeRunId:running.run.runId,prompt:'overlap'}),e=>e.status===409);
+  await m.cancelRun(running.run.runId);
+});
 test('dead owner reconciliation kills orphaned child pid and clears stale device lock',async t=>{
   const {dir}=fixture(t,'');
   const killed=[];

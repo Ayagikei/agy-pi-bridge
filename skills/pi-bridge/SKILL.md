@@ -16,7 +16,7 @@ Always pass an explicit absolute workspace path as `cwd`.
    - `cwd`: Absolute path to the workspace or worktree.
    - `prompt`: Self-contained task prompt.
    - `mode`: `"auto"` (default; waits up to `syncWaitSec <= 140` and gracefully degrades to async `runId` + `waitCommand` without killing), `"sync"`, or `"async"` (returns immediately).
-   - Optional overrides: `sessionId` (rework in the same Pi session), `whitelist` (files allowed to edit), `deviceSerial` (required for `accept_mobile`; enforces device mutex), `model`, `thinking`, `label`, `idleTimeoutSec`, `hardTimeoutSec`, `extraSystemPrompt`.
+   - Optional overrides: `resumeRunId` (one-shot resume of a finished/cancelled persistent run — auto-inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, `thinking`, so `role` and `cwd` can be omitted), `sessionId` (explicit Pi session), `whitelist` (files allowed to edit), `deviceSerial` (required for `accept_mobile`; enforces device mutex), `model`, `thinking`, `label`, `idleTimeoutSec`, `hardTimeoutSec`, `extraSystemPrompt`.
 
 2. **`pi_batch_run`** — Start multiple independent tasks concurrently in one call (rejects duplicate `deviceSerial` before spawning) and receive one aggregated `waitCommand`.
 
@@ -41,7 +41,7 @@ For tasks expected to run longer than ~2 minutes (implementation, deep review, m
 4. When the Pi run finishes—or triggers the idle/CPU stall detector—`agy-pi wait` exits immediately and prints a concise structured summary, waking Antigravity automatically with zero polling turns:
    - Exit `0`: completed cleanly.
    - Exit `1`: failed (inspect `error` / `resultPath`).
-   - Exit `124`: `stalled` alert (no JSONL events for `idleTimeoutSec` and no active child CPU; process is still alive so you can inspect via `pi_status` or stop via `pi_cancel`).
+   - Exit `124`: `stalled` alert (no JSONL events for `idleTimeoutSec` and no active child CPU; process is still alive and stdout already includes idle seconds, process-tree CPU summary, and the last 3 tools so you can decide immediately without extra `pi_status` calls).
    - Exit `130`: cancelled.
 
 ## Sidecar UI Panel (Live Monitor & Roles Studio)

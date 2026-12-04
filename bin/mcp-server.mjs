@@ -9,11 +9,11 @@ const dir=getSharedStateDir(process.env,process.argv.find(a=>a.startsWith('--sta
 let manager; const local=()=>manager ??= new PiRunManager({stateDir:dir});
 const requests=new Map();
 const str={type:'string'}, num={type:'number'}, strings={type:'array',items:str};
-const task={role:str,cwd:str,prompt:str,mode:{enum:['auto','sync','async']},syncWaitSec:num,model:str,thinking:str,deviceSerial:str,sessionId:str,extraSystemPrompt:str,whitelist:strings,label:str,idleTimeoutSec:num,softTimeoutSec:num,hardTimeoutSec:num};
+const task={role:str,cwd:str,prompt:str,resumeRunId:str,mode:{enum:['auto','sync','async']},syncWaitSec:num,model:str,thinking:str,deviceSerial:str,sessionId:str,extraSystemPrompt:str,whitelist:strings,label:str,idleTimeoutSec:num,softTimeoutSec:num,hardTimeoutSec:num};
 function tool(name,description,properties,required=[]){return {name,description,inputSchema:{type:'object',properties,required}};}
 const tools=[
-  tool('pi_run','Start Pi with a role. A wait deadline returns the running ID without cancelling it.',task,['role','cwd','prompt']),
-  tool('pi_batch_run','Start independent tasks and return one wait command.',{tasks:{type:'array',items:{type:'object',properties:task,required:['role','prompt']}},cwd:str},['tasks']),
+  tool('pi_run','Start Pi with a role (or resume a finished persistent run via resumeRunId, inheriting role/cwd/sessionId/deviceSerial). A wait deadline returns the running ID without cancelling it.',task,['prompt']),
+  tool('pi_batch_run','Start independent tasks and return one wait command.',{tasks:{type:'array',items:{type:'object',properties:task,required:['prompt']}},cwd:str},['tasks']),
   tool('pi_status','Inspect runs by ID or list active and recent runs.',{runId:str,runIds:strings}),
   tool('pi_result','Read the verdict, excerpts, errors or tool timeline; full output remains on disk.',{runId:str,section:{enum:['summary','full_excerpt','errors','timeline']},maxChars:num},['runId']),
   tool('pi_cancel','Cancel the run and its child processes.',{runId:str,reason:str},['runId']),
@@ -26,7 +26,7 @@ function result(text,structuredContent={},isError=false){
   while(size()>8300 && value.content[0].text.length>1) value.content[0].text=truncateText(value.content[0].text,Math.max(1,Math.floor(value.content[0].text.length*.8)));
   return value;
 }
-function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,resultPath:r.resultPath,eventsPath:r.eventsPath};}
+function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath};}
 async function call(name,a,signal){
   const info=await readLiveBridgeInfo(process.env,dir);
   const remote=(path,body)=>callSidecarBridge('/api/'+path,body,{info});
