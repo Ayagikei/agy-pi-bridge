@@ -1,0 +1,29 @@
+# agy-pi-bridge Tool Routing Rules
+
+When `agy-pi-bridge` is enabled, prefer its MCP tools (`agy-pi-bridge_bridge`) over hand-crafting raw `pi -p` shell pipelines.
+
+## MCP Tools
+
+- `pi_run`: Dispatch a scoped Pi role (`role`, `cwd`, `prompt`, optional `mode: "auto"|"sync"|"async"`, `syncWaitSec <= 140`, `sessionId`, `whitelist`, `deviceSerial`, `model`, `thinking`).
+  - Short exploration or routine reviews (<2 min): use `mode: "auto"` (returns the structured result in 1 turn if finished within `syncWaitSec`, or degrades gracefully to `status: "running"` with `runId` and `waitCommand`).
+  - Long implementation, deep review, or device acceptance (>2 min): use `mode: "async"` and attach the returned `waitCommand` via a background `run_command` (`WaitMsBeforeAsync: 500`) for zero-polling Reactive Wakeup instead of manual `schedule` polling or `ps`/`tail` checks.
+- `pi_batch_run`: Launch multiple independent roles in parallel (automatically enforces `deviceSerial` exclusivity) and wait via one combined `waitCommand`.
+- `pi_status`: Check live health (`healthy`, `busy_child`, `stalled`), turn/tool counts, elapsed time, and active subprocesses for one or more `runId`s.
+- `pi_result`: Retrieve bounded (`<= 7.5 KB`) structured summary, excerpts, errors, or tool timeline plus `resultPath` for full `read_file` inspection.
+- `pi_cancel`: Cleanly terminate a run's entire process group (`PGID`) and return changed-file snapshot.
+- `pi_roles`: List, inspect, upsert, delete, reset roles, or query `pi --list-models`.
+
+## Built-in Role Lanes
+
+| Role | Purpose |
+| :--- | :--- |
+| `explore_fast` / `explore_broad` / `explore_deep` | Read-only codebase lookup, call-chain tracing, and deep root-cause analysis |
+| `implement_logic` / `implement_complex` / `implement_hard` | Scoped backend/shared/domain logic implementation and tests (never UI) |
+| `review_routine` / `review_deep` | Independent read-only diff review and incremental re-review |
+| `accept_mobile` / `accept_orchestrator` | Read-only-repo multimodal simulator/device acceptance (`deviceSerial` lock enforced) |
+
+## Guardrails
+
+- Keep UI/visual/creative implementation in Antigravity rather than Pi logic workers.
+- `agy-pi wait` exit codes: `0` = completed, `1` = failed, `124` = `stalled` liveness alert (process kept alive for your decision), `130` = cancelled.
+- Surface `[Pi Bridge](sidecar://agy-pi-bridge/bridge/)` when the user wants to monitor live runs or visually edit roles in Roles Studio.

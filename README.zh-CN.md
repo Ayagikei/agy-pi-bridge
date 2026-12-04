@@ -1,0 +1,230 @@
+<div align="center">
+
+<img src="assets/logo.svg" alt="agy-pi-bridge logo" width="76" />
+
+# agy-pi-bridge
+
+**面向 Google Antigravity 的结构化 Pi CLI 代理编排插件**
+
+强类型 MCP 工具 · 零轮询事件等待器（`agy-pi wait`） · 流式 `--mode json` 智能活性看门狗 · 内置可视化 **Roles Studio** 与 **设置页（中/英切换）** Sidecar 面板
+
+[English](README.md) · 简体中文
+
+</div>
+
+---
+
+## 为什么做 `agy-pi-bridge`？
+
+日常在 Antigravity 里直接通过 `run_command("pi -p ...")` 协作，高频使用后会遇到几个典型痛点：
+- 每次派发都要重复拼写长串参数（`--model`、`--thinking`、`--exclude-tools`、`--append-system-prompt`、临时 Prompt 文件与输出重定向）。
+- 文本模式 `pi -p` 会缓冲输出直到结束，运行期间输出文件一直是 0 字节，主代理不得不反复配 `schedule` + 手工跑 `ps` / `pgrep` / `tail` 查活性。
+- Antigravity MCP 工具存在 180 秒单次调用上限，且没有后台长任务完成推送。
+
+`agy-pi-bridge` 通过**混合双轨架构**彻底解决这些问题：
+
+1. **强类型 MCP 管控层（`agy-pi-bridge_bridge`）**：提供 6 个急加载工具（`pi_run`、`pi_batch_run`、`pi_status`、`pi_result`、`pi_cancel`、`pi_roles`）。短任务（`mode: "auto"`，`syncWaitSec <= 140`）**1 轮直出结构化结果**；超时不报错、不杀进程，自动平滑降级为异步并返回 `runId` 与 `waitCommand`。
+2. **零轮询事件等待器（`agy-pi wait`）**：复用 Antigravity 原生 `run_command` 后台完成唤醒机制（Reactive Wakeup）。Pi 结束或触发卡死告警的瞬间立即退出并打印精简摘要与本次增量变更文件，零定时轮询。
+3. **流式 `--mode json` + 三层智能看门狗**：严格按 LF 分帧解析 Pi JSONL 事件流，实时追踪轮次、当前工具、重试与子进程树 CPU（自动区分正在编译/跑测试的 `busy_child` 与真正卡死的 `stalled`）；取消或硬超时按进程组（`-PGID`）整树清理，不留孤儿僵尸进程。
+4. **原生主题 Sidecar 侧边栏面板（`sidecar://agy-pi-bridge/bridge/`）**：
+   - **运行监控（Runs）**：实时任务列表、工具时间线、本次增量变更文件、快速试跑（Quick Run）、一键取消与结果发回聊天。
+   - **角色编辑器（Roles Studio）**：可视化新增、编辑、复制、重置、JSON 导入导出角色预设，支持拉取本机 `pi --list-models` 自动补全，保存后写入 `profiles.json` 对 MCP 与 CLI 实时生效。
+   - **设置页（Settings）**：默认英文，支持一键切换简体中文并跨会话持久保存；支持调整轮询间隔、查看运行环境与目录路径、清理历史，并内置一键发送给 Agent 的角色配置引导 Prompt。
+5. **保持 1x 额度倍率**：插件不包含 Antigravity 自定义 `agents/*.md`，仅包含 MCP、CLI、Rules、Skill 与 Sidecar。
+
+---
+
+## 环境要求
+
+- **Node.js >= 22**（零第三方运行依赖；`install.sh` / `install.ps1` 也会自动探测 Antigravity 内置的 `agy-node`）
+- 已安装并完成认证的 **[Pi CLI](https://github.com/earendil-works/pi)**（可正常运行 `pi --list-models`）
+- **Google Antigravity**（Desktop / IDE / CLI）
+
+---
+
+## 安装指南
+
+### 方式一：克隆并运行安装脚本（推荐）
+
+macOS / Linux：
+
+```bash
+git clone https://github.com/Ayagikei/agy-pi-bridge.git
+cd agy-pi-bridge
+
+# 拷贝安装到 ~/.gemini/config/plugins/agy-pi-bridge
+./install.sh
+
+# 或软链安装（本地开发实时生效）
+./install.sh --link
+```
+
+Windows PowerShell：
+
+```powershell
+git clone https://github.com/Ayagikei/agy-pi-bridge.git
+cd agy-pi-bridge
+.\install.ps1
+# 或目录联接开发安装：
+.\install.ps1 --link
+```
+
+### 方式二：直接克隆到 Antigravity 插件目录
+
+```bash
+git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins/agy-pi-bridge
+```
+
+### 方式三：直接让 Antigravity 帮你安装
+
+把下面这段话直接发给 Antigravity：
+
+```text
+请帮我克隆 https://github.com/Ayagikei/agy-pi-bridge.git 并运行 install.sh（Windows 运行 install.ps1）完成安装，完成后给我插件管理页和 Pi Bridge 侧边栏面板的直达链接。
+```
+
+安装完成后：
+1. 在 Antigravity **Customizations → Installed**（或 `customization://agy-pi-bridge`）中确认 **Pi Agent Bridge** 已启用。
+2. 开启一个**新会话**，即可自动挂载 6 个急加载 MCP 工具与路由规则。
+3. 打开侧边栏面板 `sidecar://agy-pi-bridge/bridge/`，可在 **Settings（设置）** 中一键切换为简体中文。
+
+---
+
+## 配置角色（安装后推荐第一步）
+
+为了兼容不同开发者的模型订阅，**内置的 10 个默认角色都预配好了只读护栏、防二次委派、设备互斥锁与看门狗超时，但 `model` 默认留空**（自动沿用你的 Pi CLI 默认模型），避免硬编码特定账号才有的私有模型名。
+
+你有 **3 种方式** 给各角色分配你本机最合适的模型：
+
+### 方式一：让 Antigravity Agent 自动帮你配好所有角色（最省心）
+
+在新会话中直接发送下面这段提示词（也可以在 **Pi Bridge → 设置** 页面一键点击「发送到聊天」）：
+
+```text
+请使用 pi_roles(operation: "models") 查看我本机可用的 Pi 模型（模型较多时按 provider 过滤），然后结合我的常用模型，通过 pi_roles(operation: "upsert") 帮我自动配置好 agy-pi-bridge 的 explore、implement、review 和 accept_mobile 等内置角色的模型与 thinking 强度。
+```
+
+如果你想自己指定分工策略，也可以直接告诉 Agent，例如：
+
+```text
+请先用 pi_roles(operation: "models", provider: "openai") 查一下我本机可用模型，然后用 pi_roles(operation: "upsert") 帮我配置 agy-pi-bridge 角色：
+- explore_fast / explore_deep：分别配我常用的轻量探索模型和深度分析模型（保持只读）
+- implement_logic / implement_complex：配我的主力编码模型（保持单层执行，不开启子代理）
+- review_routine / review_deep：配我的独立代码审查模型
+- accept_mobile：配支持图片的多模态验收模型（保留设备序列号互斥锁）
+配置完成后给我一张角色映射表确认。
+```
+
+> **写给 Agent / 高级用户的提示**：本机模型数量较多时，直接调用 `pi_roles(operation: "models")` 会自动按 `provider` 分组汇总；如需查看某个厂商的完整清单，传入 `provider` 或 `query` 过滤（例如 `pi_roles(operation: "models", provider: "openai", query: "mini")`）。通过 `pi_roles(operation: "upsert")` 保存的修改会原子写入 `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profiles.json`，对 MCP、CLI 与 Sidecar UI 立即热生效。
+
+### 方式二：在 Sidecar 可视化面板（Roles Studio）中编辑
+
+打开 **Pi Bridge**（`sidecar://agy-pi-bridge/bridge/`）→ **角色（Roles）**：
+- 点击任意内置角色（或点 **+ 新建角色**）；
+- 点击 **模型列表** 按钮一键拉取本机 `pi --list-models` 补全候选；
+- 可视化调整主模型、Thinking 强度、Fallback 回退模型、会话模式、只读/子代理/设备锁开关、排除工具标签、三层超时和追加系统提示词；
+- 点 **保存** 即时生效，无需重启；也可点 **JSON** 随时备份、导入或分享配置。
+
+### 方式三：直接编辑 `profiles.json`
+
+本地覆写保存在 `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profiles.json`（JSON 数组，只写需要覆盖的字段即可自动与内置默认合并）：
+
+```json
+[
+  {
+    "id": "explore_fast",
+    "model": "你的provider/轻量模型",
+    "thinking": "medium"
+  },
+  {
+    "id": "implement_logic",
+    "model": "你的provider/主力编码模型",
+    "thinking": "low",
+    "systemPromptAppend": "请亲自完成全部代码修改与验证，禁止再向子代理二次委派实现，不要执行 git commit 或 push。"
+  },
+  {
+    "id": "review_deep",
+    "model": "你的provider/深度审查模型",
+    "thinking": "high"
+  },
+  {
+    "id": "accept_mobile",
+    "model": "你的provider/多模态验收模型",
+    "thinking": "high"
+  }
+]
+```
+
+---
+
+## 内置角色一览
+
+| 角色 ID | 分类 | 默认安全护栏 | 会话模式 |
+| :--- | :--- | :--- | :--- |
+| `explore_fast` / `explore_broad` / `explore_deep` | 探索 | 只读（排除 `edit,write,bash`）、单层执行（禁用子代理） | Ephemeral |
+| `implement_logic` / `implement_complex` / `implement_hard` | 实现 | 直接修改源码、单层执行（禁用子代理防孤儿挂起） | Persistent |
+| `review_routine` / `review_deep` | 审查 | 只读、单层执行、结构化分级审查契约 | Ephemeral |
+| `accept_mobile` | 验收 | 仓库源码只读（排除 `edit,write`，保留 `bash`）、强制 `deviceSerial` 设备互斥锁 | Persistent |
+| `accept_orchestrator` | 验收 | 仓库源码只读（排除 `edit,write`）、允许调度只读验收子代理 | Persistent |
+
+---
+
+## MCP 工具与 CLI 速查
+
+### MCP 工具（`agy-pi-bridge_bridge`）
+
+| 工具 | 作用 |
+| :--- | :--- |
+| `pi_run` | 派发指定角色（支持 `mode: "auto" \| "sync" \| "async"`、`syncWaitSec <= 140`、`sessionId` 续跑、`whitelist`、`deviceSerial`） |
+| `pi_batch_run` | 并发启动多个独立任务（启动前预检同设备冲突，中途失败自动回滚已启动任务） |
+| `pi_status` | 实时查看健康度（`healthy` / `busy_child` / `stalled`）、轮次、工具数、耗时与子进程状态 |
+| `pi_result` | 按区块（`summary` / `full_excerpt` / `errors` / `timeline`）拉取 `<= 7.5 KB` 摘要及完整落盘路径 |
+| `pi_cancel` | 按进程组（`-PGID`）彻底终止任务及全部子进程，并回报增量变更文件 |
+| `pi_roles` | 列出、查看、新增/覆写、删除、重置角色，或按 `provider` / `query` 过滤查询本机 Pi 模型 |
+
+### CLI 命令（`bin/agy-pi.mjs`）
+
+```bash
+# 零轮询等待任务完成（退出码：0=完成, 1=失败, 124=卡死告警, 130=已取消）
+node bin/agy-pi.mjs wait <runId...> [--mode all|any] [--no-stall-exit]
+
+# 终端直接派发、查看状态或取消
+node bin/agy-pi.mjs run --role review_routine --cwd /path/to/repo --prompt "审查当前 git diff"
+node bin/agy-pi.mjs status [runId]
+node bin/agy-pi.mjs cancel <runId>
+
+# 查看角色与过滤本机可用模型
+node bin/agy-pi.mjs roles list
+node bin/agy-pi.mjs roles models
+node bin/agy-pi.mjs roles models --provider openai --query mini
+```
+
+---
+
+## 卸载
+
+```bash
+./uninstall.sh
+# 如需同时清除本地保存的 profiles.json、settings.json 与运行历史：
+./uninstall.sh --purge-state
+```
+
+Windows PowerShell：
+
+```powershell
+.\uninstall.ps1
+# 同时清理状态目录：
+.\uninstall.ps1 --purge-state
+```
+
+---
+
+## 本地测试
+
+```bash
+npm test
+```
+
+## 开源协议
+
+MIT

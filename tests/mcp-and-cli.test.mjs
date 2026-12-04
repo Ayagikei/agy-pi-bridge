@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { JsonlLineSplitter } from '../lib/jsonl-stream.mjs';
+
+function fixture(t){
+  const dir=mkdtempSync(join(tmpdir(),'pi-cli-')), bin=join(dir,'pi');t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  writeFileSync(bin,`#!/usr/bin/env node\nsetTimeout(()=>console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: pass\\n'+'🔥'.repeat(6000)}]}})),250);`,{mode:0o755});
+  const env={...process.env,AGY_PI_BIN:bin};
+  return {dir,env,cli:(...args)=>promisify(execFile)(process.execPath,['bin/agy-pi.mjs',...args,'--state-dir',dir,'--json'],{env,timeout:10000})};
+}
+test('offline async CLI survives launcher exit and wakes a separate waiter',async t=>{
+  const {dir,cli}=fixture(t);const {run,waitCommand}=JSON.parse((await cli('run','--role','explore_fast','--cwd',dir,'--prompt','demo','--mode','async')).stdout);
+  assert.equal(run.status,'running');assert.match(waitCommand,/wait /);const {stdout}=await cli('wait',run.runId);assert(Buffer.byteLength(stdout)<=6000);assert.equal(JSON.parse(stdout).runs[0].status,'completed');
+});
+test('wait returns stalled, cancelled, failed and any/all outcomes without cancelling targets',async t=>{
+  const {dir,cli}=fixture(t);
+  for(const [id,status,health] of [['s','running','stalled'],['c','cancelled','ended'],['f','failed','ended'],['ok','completed','ended'],['busy','running','busy_child']]){
+    const path=join(dir,'runs',id);mkdirSync(path,{recursive:true});writeFileSync(join(path,'meta.json'),JSON.stringify({runId:id,ownerPid:process.pid,status,health,exitCode:0}));
+  }
+  for(const [id,code] of [['s',124],['c',130],['f',1]])await assert.rejects(cli('wait',id),e=>e.code===code && JSON.parse(e.stdout).runs[0].runId===id);
+  assert.equal(JSON.parse((await cli('status','s')).stdout).runs[0].status,'running');await cli('wait','busy','ok','--mode','any');await assert.rejects(cli('wait','busy','ok','--timeout','0'),e=>e.code===124);
+});
+test('MCP sync deadline returns a usable run ID; result stays bounded and batch rejects duplicate devices',async t=>{
+  const {dir,env,cli}=fixture(t);const proc=spawn(process.execPath,['bin/mcp-server.mjs','--state-dir='+dir],{env,stdio:['pipe','pipe','inherit']});
+  t.after(async()=>{const ended=once(proc,'close');proc.stdin.end();await ended;});
+  const waiting=new Map();let next=0;const lines=new JsonlLineSplitter(s=>{const r=JSON.parse(s);waiting.get(r.id)(r.result);waiting.delete(r.id);});proc.stdout.on('data',c=>lines.write(c));
+  function rpc(method,params){const id=++next;return new Promise(ok=>{waiting.set(id,ok);proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');});}
+  const call=(name,args)=>rpc('tools/call',{name,arguments:args});assert.equal((await rpc('tools/list')).tools.length,6);
+  const p={role:'explore_fast',prompt:'hi',cwd:dir};const started=await call('pi_run',{...p,mode:'sync',syncWaitSec:0});assert(!started.isError);const {runId,status,waitCommand}=started.structuredContent;assert.equal(status,'running');assert.match(waitCommand,new RegExp(runId));
+  const bad=await call('pi_batch_run',{tasks:[{...p,deviceSerial:'x'},{...p,deviceSerial:'x'}]});assert(bad.isError);assert.equal((await call('pi_status',{})).structuredContent.runs.length,1);
+  await cli('wait',runId);const result=await call('pi_result',{runId,maxChars:100000});assert(!result.isError);assert(Buffer.byteLength(JSON.stringify(result))<8500);assert.match(result.content[0].text,/Verdict: pass/);
+  const batch=await call('pi_batch_run',{cwd:dir,tasks:[p,p]});await cli('wait',...batch.structuredContent.runIds);assert.match(batch.structuredContent.waitCommand,/--mode all/);
+});
+test('MCP framed request counts bytes, not Unicode code units',async t=>{
+  const {dir,env}=fixture(t);const p=spawn(process.execPath,['bin/mcp-server.mjs','--state-dir='+dir],{env});const text=JSON.stringify({jsonrpc:'2.0',id:'🧪',method:'ping'});const out=[];p.stdout.on('data',c=>out.push(c));p.stdin.end(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);await once(p,'close');const [header,body]=Buffer.concat(out).toString().split('\r\n\r\n');assert.equal(header,'Content-Length: '+Buffer.byteLength(body));assert.equal(JSON.parse(body).id,'🧪');
+});

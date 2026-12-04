@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm test
+      - name: Check plugin manifests and files
+        if: runner.os == 'Linux'
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, statSync } from 'node:fs';
+          for (const path of ['plugin.json', 'mcp_config.json', 'sidecars/bridge/sidecar.json']) {
+            JSON.parse(readFileSync(path, 'utf8'));
+          }
+          for (const path of ['assets/logo.svg', 'bin/mcp-server.mjs', 'bin/agy-pi.mjs', 'sidecars/bridge/main.mjs', 'rules/AGENTS.md', 'skills/pi-bridge/SKILL.md']) {
+            if (!statSync(path).isFile()) throw new Error(`Not a file: ${path}`);
+          }
+          NODE

@@ -1,0 +1,39 @@
+{
+  "name": "agy-pi-bridge",
+  "version": "0.1.0",
+  "description": "Structured Pi CLI agent bridge for Google Antigravity — MCP tools, zero-polling CLI waiter, JSONL liveness watchdog, and a visual Roles Studio sidecar panel",
+  "type": "module",
+  "license": "MIT",
+  "author": "Ayagikei",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Ayagikei/agy-pi-bridge.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Ayagikei/agy-pi-bridge/issues"
+  },
+  "homepage": "https://github.com/Ayagikei/agy-pi-bridge#readme",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agy-pi": "./bin/agy-pi.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "install:plugin": "node scripts/install.mjs",
+    "install:link": "node scripts/install.mjs --link",
+    "uninstall:plugin": "node scripts/uninstall.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "agy",
+    "antigravity-plugin",
+    "pi",
+    "pi-coding-agent",
+    "subagent",
+    "orchestration",
+    "mcp",
+    "sidecar"
+  ]
+}
