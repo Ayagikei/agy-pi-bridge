@@ -1,20 +1,21 @@
 #!/usr/bin/env node
-import { fork } from 'node:child_process';
 import { readFileSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { callSidecarBridge, getSharedStateDir, readLiveBridgeInfo } from '../lib/bridge.mjs';
-import { PiRunManager, active, startAndWait } from '../lib/run-manager.mjs';
+import { PiRunManager, active, spawnDetachedRun, startAndWait, waitCommand } from '../lib/run-manager.mjs';
 import { listAvailableModels, formatModelListText } from '../lib/profiles.mjs';
 import { byteCap, formatRunSummaryText } from '../lib/format.mjs';
 
 // A short-lived CLI must not strand a running Pi with nobody draining its pipes.
 async function background(params,stateDir){
-  const owner=fork(new URL(import.meta.url),['--own-run'],{detached:true,stdio:['ignore','ignore','ignore','ipc']});
-  return new Promise((ok,no)=>{
-    owner.once('error',no); owner.once('exit',code=>no(Error(`Run owner exited: ${code}`)));
-    owner.once('message',reply=>{owner.disconnect();owner.unref();reply.error?no(Error(reply.error)):ok(reply.data);});owner.send({params,stateDir});
-  });
+  const started=await spawnDetachedRun(params,{stateDir});
+  if(params.mode!=='async'){
+    const m=new PiRunManager({stateDir});
+    const wait=params.syncWaitSec ?? m.roleRegistry.get(started.run.role)?.syncWaitSec ?? 90;
+    started.run=await m.waitForRun(started.run.runId,Math.min(140,Math.max(0,wait))*1000);
+  }
+  return started;
 }
 function report(runs,json,waitCmd){
   if(!json)return byteCap(runs.map(r=>formatRunSummaryText(r,{waitCmd})).join('\n\n'),5999);
@@ -77,5 +78,16 @@ async function main(){
   throw Error('Usage: agy-pi <wait|run|status|cancel|roles> [options]');
 }
 if(process.argv[2]==='--own-run' && process.send){
-  process.once('message',async({params,stateDir})=>{try{const data=await startAndWait(new PiRunManager({stateDir}),params);process.send({data});}catch(e){process.send({error:e.message});}});
+  process.once('message',async({params,stateDir,piBin})=>{
+    try{
+      const m=new PiRunManager({stateDir,piBin});
+      const {run,completion}=m.startRun(params);
+      process.send({data:{run,waitCommand:waitCommand([run.runId],stateDir)}});
+      await completion;
+      process.exit(0);
+    }catch(e){
+      process.send({error:e.message,status:e.status});
+      process.exit(1);
+    }
+  });
 }else try{process.exitCode=await main();}catch(e){console.error(e.message);process.exitCode=1;}

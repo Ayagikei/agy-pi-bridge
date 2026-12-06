@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { renderAppHtml } from '../../lib/ui-html.mjs';
 import { getSharedStateDir, writeBridgeInfo, removeBridgeInfo, writeJson } from '../../lib/bridge.mjs';
 import { RoleRegistry, listAvailableModels, invalid } from '../../lib/profiles.mjs';
-import { PiRunManager, active, startAndWait, startBatch } from '../../lib/run-manager.mjs';
+import { PiRunManager, active, startAndWait, startBatchAsync } from '../../lib/run-manager.mjs';
 
 const version = JSON.parse(readFileSync(new URL('../../plugin.json',import.meta.url))).version;
 const exec = promisify(execFile);
@@ -19,7 +19,7 @@ function preload() {
   }
   return `(() => { const query=new URLSearchParams(location.search);const api=(url,opts={})=>{const h=new Headers(opts.headers);h.set('X-Sidecar-Token',query.get('token')||'');return fetch(url,{...opts,headers:h})};let uris=[];const listeners=new Set();addEventListener('message',e=>{if(e.source===parent&&e.data?.type==='workspace-change'){uris=e.data.payload?.workspaceUris||[];for(const f of listeners)f(uris)}});window.sidecar={fetch:api,conversationId:query.get('conversationId'),getWorkspaceUris:async()=>uris,onWorkspaceChange:f=>{listeners.add(f);return ()=>listeners.delete(f)},agent:{async sendMessage(message,conversationId=query.get('conversationId')){const r=await api('/_sidecar/send-message',{method:'POST',body:JSON.stringify({message,conversationId})});if(!r.ok)throw Error(await r.text());return r.json()}}}; })();`;
 }
-export async function createBridgeSidecarServer({ port=0, token=process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN, stateDir=getSharedStateDir(), roleRegistry=new RoleRegistry(stateDir), piBin=process.env.AGY_PI_BIN || 'pi', runManager=new PiRunManager({stateDir,roleRegistry,piBin}), agentApiExec=exec } = {}) {
+export async function createBridgeSidecarServer({ port=0, token=process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN, stateDir=getSharedStateDir(), roleRegistry=new RoleRegistry(stateDir), piBin=process.env.AGY_PI_BIN || 'pi', detachedRuns=true, runManager=new PiRunManager({stateDir,roleRegistry,piBin,detachedRuns}), agentApiExec=exec } = {}) {
   const bridgeToken=randomBytes(32).toString('hex'), secrets=[bridgeToken,token].filter(Boolean).map(v=>Buffer.from(v));
   const roles=runManager.roleRegistry, clients=new Set();
   const settingsPath=join(stateDir,'settings.json');
@@ -90,7 +90,7 @@ export async function createBridgeSidecarServer({ port=0, token=process.env.ANTI
       const b=JSON.parse(Buffer.concat(chunks).toString() || '{}');
       switch(path) {
         case '/api/runs/start': return json(200,await startAndWait(runManager,b));
-        case '/api/runs/batch': return json(200,startBatch(runManager,b));
+        case '/api/runs/batch': return json(200,await startBatchAsync(runManager,b));
         case '/api/runs/cancel': return json(200,{run:await runManager.cancelRun(b.runId,b.reason)});
         case '/api/runs/clear-history': return json(200,{removed:runManager.clearHistory()});
         case '/api/roles/upsert': {const role=roles.upsert(b.profile);change({type:'roles'});return json(200,{role,roles:roles.list()});}
@@ -127,7 +127,11 @@ export async function createBridgeSidecarServer({ port=0, token=process.env.ANTI
   try {writeBridgeInfo({port,token:bridgeToken},process.env,stateDir);} catch(e){server.close();throw e;}
   runManager.on('change',change); const ping=setInterval(()=>writeSse(': ping\n\n'),15000).unref();
   let closing;
-  async function shutdown(){removeBridgeInfo(process.pid,process.env,bridgeToken,stateDir);clearInterval(ping);runManager.off('change',change);for(const c of clients)c.end();const closed=new Promise(ok=>server.close(ok));server.closeAllConnections();await Promise.all([closed,runManager.shutdown()]);}
+  async function shutdown(){
+    removeBridgeInfo(process.pid,process.env,bridgeToken,stateDir);clearInterval(ping);runManager.off('change',change);for(const c of clients)c.end();const closed=new Promise(ok=>server.close(ok));server.closeAllConnections();
+    // Detached run owners intentionally survive Sidecar restarts so long Pi tasks are never killed.
+    await Promise.all([closed, runManager.detachedRuns ? Promise.resolve() : runManager.shutdown()]);
+  }
   return {server,port,token:bridgeToken,runManager,roleRegistry:roles,close:()=>closing ??= shutdown()};
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(realpathSync(process.argv[1])).href){

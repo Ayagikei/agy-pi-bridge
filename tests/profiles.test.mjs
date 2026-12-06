@@ -33,3 +33,28 @@ test('model discovery deduplicates table rows, supports provider/query filtering
   assert.match(text,/cursor \(120\)/);
   assert.match(text,/openai \(1\): openai\/gpt-5-mini/);
 });
+test('model discovery never caches failures, preserves prior cache on timeout, and surfaces stderr',async t=>{
+  const bin=join(fixture(t),'pi');
+  writeFileSync(bin,`#!/usr/bin/env node\nconsole.log('provider model\\nopenai gpt-5');`,{mode:0o755});
+  const ok=await listAvailableModels({piBin:bin,force:true});
+  assert.deepEqual(ok.models,['openai/gpt-5']);
+  assert.equal(ok.error,null);
+
+  // Timeout on forced refresh reuses cached models with a descriptive warning
+  writeFileSync(bin,`#!/usr/bin/env node\nsetTimeout(()=>{}, 5000);`,{mode:0o755});
+  const degraded=await listAvailableModels({piBin:bin,force:true,timeoutMs:120});
+  assert.deepEqual(degraded.models,['openai/gpt-5']);
+  assert.equal(degraded.error,null);
+  assert.match(degraded.warning,/timed out after 120ms/);
+
+  // Fresh binary with no prior cache reports stderr and does NOT poison subsequent retries
+  const bin2=join(fixture(t),'pi2');
+  writeFileSync(bin2,`#!/usr/bin/env node\nconsole.error('auth store locked'); process.exit(1);`,{mode:0o755});
+  const fail=await listAvailableModels({piBin:bin2});
+  assert.deepEqual(fail.models,[]);
+  assert.match(fail.error,/auth store locked/);
+  writeFileSync(bin2,`#!/usr/bin/env node\nconsole.log('provider model\\nopenai gpt-5-mini');`,{mode:0o755});
+  const recovered=await listAvailableModels({piBin:bin2});
+  assert.deepEqual(recovered.models,['openai/gpt-5-mini']);
+  assert.equal(recovered.error,null);
+});

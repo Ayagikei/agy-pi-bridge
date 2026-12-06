@@ -25,7 +25,7 @@ test('argv, prompt and authoritative assistant text survive a provider fallback'
   assert.match(readFileSync(r.eventsPath,'utf8'),/bridge_fallback/);assert.equal(m.getRunDetail(r.runId).promptText,first.at(-1));
 });
 test('timeout and abort only stop waiting; idle recovers on the next event',async t=>{
-  const {m,start}=fixture(t,`console.log('{"type":"turn_start"}');setTimeout(()=>console.log('{"type":"agent_settled"}'),400);setTimeout(()=>{},500)`);
+  const {m,start}=fixture(t,`console.log('{"type":"turn_start"}');setTimeout(()=>console.log('{"type":"agent_settled"}'),450);setTimeout(()=>{},550)`,{inspectTree:async()=>({alive:true,rootCpu:0,descendantCpu:0,totalCpu:0,childCount:0,activeChildren:[],childrenArgs:[],externalBuildDaemons:[]})});
   const states=[];m.on('change',r=>states.push(r.health));const {run,completion}=start({idleTimeoutSec:.12});
   assert.equal((await m.waitForRun(run.runId,10)).status,'running');assert.equal((await m.waitForRun(run.runId,5000,AbortSignal.timeout(30))).status,'running');
   assert.equal((await completion).status,'completed');const i=states.indexOf('stalled');assert(i>=0 && states.slice(i+1).includes('healthy'));
@@ -119,4 +119,31 @@ test('dead owner reconciliation kills orphaned child pid and clears stale device
   assert.equal(m2.getRun('orphan-run').status,'failed');
   assert.deepEqual(killed,[process.pid]);
   assert.throws(()=>readFileSync(lockPath),{code:'ENOENT'});
+});
+test('watchdog treats external build/daemon commands as busy_child instead of false stalled',async t=>{
+  const gradleTree = async () => ({
+    alive: true, rootCpu: 0.1, descendantCpu: 0, totalCpu: 0.1, childCount: 3,
+    activeChildren: [], childrenArgs: ['sh -c ./gradlew :shared:jvmTest > /tmp/build.log 2>&1'],
+    externalBuildDaemons: [{ pid: 99999, cpu: 145.2, command: 'GradleDaemon' }],
+  });
+  const {m: mBuild, start: startBuild} = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'b1',toolName:'bash',args:{command:'./gradlew :shared:jvmTest > /tmp/build.log 2>&1'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: gradleTree });
+  const { run: buildRun } = startBuild({ role: 'implement_logic', idleTimeoutSec: 0.08 });
+  await until(() => mBuild.getRun(buildRun.runId).health === 'busy_child');
+  assert.equal(mBuild.getRun(buildRun.runId).processTree?.buildGrace, true);
+  await mBuild.cancelRun(buildRun.runId);
+
+  // Non-build stalled command (e.g. hung adb logcat with 0% CPU and no daemon) still triggers stalled
+  const deadAdbTree = async () => ({
+    alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 1,
+    activeChildren: [], childrenArgs: ['adb -s emulator-5554 logcat -d'],
+    externalBuildDaemons: [],
+  });
+  const {m: mAdb, start: startAdb} = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'a1',toolName:'bash',args:{command:'adb -s emulator-5554 logcat -d'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: deadAdbTree });
+  const { run: adbRun } = startAdb({ role: 'implement_logic', idleTimeoutSec: 0.08 });
+  await until(() => mAdb.getRun(adbRun.runId).health === 'stalled');
+  await mAdb.cancelRun(adbRun.runId);
 });

@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { callSidecarBridge, getSharedStateDir, readLiveBridgeInfo } from '../lib/bridge.mjs';
-import { PiRunManager, active, startAndWait, startBatch } from '../lib/run-manager.mjs';
+import { PiRunManager, active, startAndWait, startBatchAsync } from '../lib/run-manager.mjs';
 import { listAvailableModels, formatModelListText } from '../lib/profiles.mjs';
 import { formatRunSummaryText, truncateText } from '../lib/format.mjs';
 
 // Always use the shared plugin_state directory (same as Sidecar & CLI) unless explicitly overridden with --state-dir.
 const dir=getSharedStateDir(process.env,process.argv.find(a=>a.startsWith('--state-dir='))?.slice(12));
-let manager; const local=()=>manager ??= new PiRunManager({stateDir:dir});
+let manager; const local=()=>manager ??= new PiRunManager({stateDir:dir,detachedRuns:true});
 const requests=new Map();
 const str={type:'string'}, num={type:'number'}, strings={type:'array',items:str};
 const task={role:str,cwd:str,prompt:str,resumeRunId:str,mode:{enum:['auto','sync','async']},syncWaitSec:num,model:str,thinking:str,deviceSerial:str,sessionId:str,extraSystemPrompt:str,whitelist:strings,label:str,idleTimeoutSec:num,softTimeoutSec:num,hardTimeoutSec:num};
@@ -37,7 +37,7 @@ async function call(name,a,signal){
     return result(formatRunSummaryText(data.run,{waitCmd:data.waitCommand}),{...compact(data.run),waitCommand:data.waitCommand});
   }
   if(name==='pi_batch_run'){
-    const b=info?await remote('runs/batch',a):startBatch(local(),a);return result(b.waitCommand,{runIds:b.runIds,waitCommand:b.waitCommand});
+    const b=info?await remote('runs/batch',a):await startBatchAsync(local(),a);return result(b.waitCommand,{runIds:b.runIds,waitCommand:b.waitCommand});
   }
   if(name==='pi_status'){
     const ids=a.runIds || (a.runId?[a.runId]:[]), runs=ids.length?await Promise.all(ids.map(get)):info?(await state()).runs:local().listRuns({limit:Infinity}).filter((r,i)=>i<30 || active(r));
@@ -94,7 +94,7 @@ async function dispatch(text,framed) {
   try {
     let value;
     switch(method) {
-      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.1.0'}}; break;
+      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.0'}}; break;
       case 'ping': value={}; break;
       case 'tools/list': value={tools}; break;
       case 'tools/call':
@@ -124,7 +124,9 @@ process.stdin.on('data',chunk=>{
 });
 async function shutdown() {
   for(const c of requests.values()) c.abort();
-  await manager?.shutdown(); process.stdin.destroy();
+  // Detached run owners keep executing safely across idle MCP stdio teardown.
+  if (manager && !manager.detachedRuns) await manager.shutdown();
+  process.stdin.destroy();
 }
 for(const sig of ['SIGTERM','SIGINT']) process.once(sig,shutdown);
 process.stdin.once('end',shutdown);

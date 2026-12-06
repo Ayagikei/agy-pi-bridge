@@ -162,3 +162,70 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('detached run owners survive sidecar restart and respond quickly to cross-process cancel', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-pi-detached-'));
+  const stateDir = join(root, 'state');
+  const workDir = join(root, 'repo');
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(workDir, { recursive: true });
+  const piBin = join(root, 'slow-pi.mjs');
+  writeFileSync(piBin, `#!/usr/bin/env node
+const prompt = process.argv.at(-1) || '';
+if (prompt.includes('stay-alive')) {
+  console.log(JSON.stringify({ type: 'turn_start' }));
+  setInterval(() => {}, 1000);
+} else {
+  console.log(JSON.stringify({ type: 'turn_start' }));
+  setTimeout(() => {
+    console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'survived restart!' }], stopReason: 'stop' } }));
+    console.log(JSON.stringify({ type: 'agent_settled', aborted: false }));
+    process.exit(0);
+  }, 450);
+}
+`);
+  chmodSync(piBin, 0o755);
+
+  const token = 'restart-token';
+  const headers = { 'X-Sidecar-Token': token, 'Content-Type': 'application/json' };
+  const app1 = await createBridgeSidecarServer({ port: 0, token, stateDir, piBin, detachedRuns: true });
+  let app2;
+  try {
+    // Launch async run via Sidecar 1, then immediately shut down Sidecar 1
+    const started = await (await fetch(`http://127.0.0.1:${app1.port}/api/runs/start`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ role: 'explore_fast', cwd: workDir, prompt: 'finish-after-restart', mode: 'async' }),
+    })).json();
+    assert.equal(started.run.status, 'running');
+    await app1.close();
+
+    // Start Sidecar 2 on the same stateDir and verify the run finishes cleanly
+    app2 = await createBridgeSidecarServer({ port: 0, token, stateDir, piBin, detachedRuns: true });
+    let finalRun;
+    for (let i = 0; i < 40; i++) {
+      const res = await (await fetch(`http://127.0.0.1:${app2.port}/api/runs/${started.run.runId}`, { headers })).json();
+      finalRun = res.run;
+      if (finalRun.status !== 'running') break;
+      await new Promise(r => setTimeout(r, 80));
+    }
+    assert.equal(finalRun.status, 'completed');
+    assert.match(finalRun.summary || finalRun.excerpt || '', /survived restart!/);
+
+    // Verify fast cross-process cancellation via cancel.json watcher
+    const longRun = await (await fetch(`http://127.0.0.1:${app2.port}/api/runs/start`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ role: 'explore_fast', cwd: workDir, prompt: 'stay-alive', mode: 'async' }),
+    })).json();
+    const t0 = Date.now();
+    const cancelled = await (await fetch(`http://127.0.0.1:${app2.port}/api/runs/cancel`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ runId: longRun.run.runId, reason: 'user stop' }),
+    })).json();
+    assert.equal(cancelled.run.status, 'cancelled');
+    assert.ok(Date.now() - t0 < 3000, 'Expected fast cross-process cancel');
+  } finally {
+    await app1.close().catch(() => {});
+    if (app2) await app2.close().catch(() => {});
+    rmSync(root, { recursive: true, force: true });
+  }
+});
