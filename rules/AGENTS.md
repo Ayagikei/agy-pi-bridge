@@ -26,5 +26,6 @@ When `agy-pi-bridge` is enabled, prefer its MCP tools (`agy-pi-bridge_bridge`) o
 ## Guardrails
 
 - Keep UI/visual/creative implementation in Antigravity rather than Pi logic workers.
+- Read-only roles (`explore_*`, `review_*`) automatically disable `bash` and MCP (`--no-mcp` + `codemode,mcp,mcp__*`); when requesting a diff review, pass changed file paths or an exported diff file path in `prompt`.
 - `agy-pi wait` exit codes: `0` = completed, `1` = failed, `124` = `stalled` liveness alert (process kept alive; output already includes recent tools and process-tree diagnostics for immediate decision), `130` = cancelled.
 - Surface `[Pi Bridge](sidecar://agy-pi-bridge/bridge/)` when the user wants to monitor live runs or visually edit roles in Roles Studio.

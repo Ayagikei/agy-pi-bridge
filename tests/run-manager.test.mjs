@@ -77,21 +77,29 @@ test('changedFiles reports only files added or modified during the Pi run, ignor
   assert.equal(r.status,'completed');
   assert.deepEqual(r.changedFiles,['created-by-pi.txt']);
 });
-test('resumeRunId inherits role, cwd, sessionId, deviceSerial, model and rejects active or ephemeral runs',async t=>{
-  const {dir,m}=fixture(t,`const args=process.argv.slice(2);
+test('resumeRunId inherits role, cwd, sessionId, deviceSerial, model and rejects active, ephemeral, or mismatched-cwd runs',async t=>{
+  const {dir,m}=fixture(t,`const fs=require('fs');const args=process.argv.slice(2);
+    fs.appendFileSync('argv.log', JSON.stringify(args)+'\\n');
     if (args.at(-1).includes('stay-open')) { setInterval(()=>{}, 1000); }
     else {
-      const sid = args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : 'none';
+      const sid = args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : 'ephemeral-in-memory-id';
+      console.log(JSON.stringify({type:'session',version:3,id:sid,cwd:process.cwd()}));
       console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'sid='+sid}]}}));
     }`);
-  // Ephemeral run cannot be resumed
+  // Ephemeral run MUST keep sessionId=null even when Pi emits a session header event, and must pass --no-mcp
   const eph=await m.startRun({role:'explore_fast',cwd:dir,prompt:'one-shot'}).completion;
+  assert.equal(eph.sessionId,null);
   assert.throws(()=>m.startRun({resumeRunId:eph.runId,prompt:'again'}),/no persistent sessionId/);
+  const firstArgv=JSON.parse(readFileSync(join(dir,'argv.log'),'utf8').trim().split('\n')[0]);
+  assert(firstArgv.includes('--no-mcp'));
+  assert(firstArgv[firstArgv.indexOf('--exclude-tools')+1].includes('mcp__*'));
 
-  // Persistent run can be resumed with only resumeRunId + prompt
+  // Persistent run can be resumed with only resumeRunId + prompt (and accept_mobile does NOT disable MCP)
   const first=await m.startRun({role:'accept_mobile',cwd:dir,prompt:'wave 1',deviceSerial:'emu-7',model:'test/model-a',thinking:'high'}).completion;
   assert.equal(first.status,'completed');
   assert.ok(first.sessionId);
+  const acceptArgv=JSON.parse(readFileSync(join(dir,'argv.log'),'utf8').trim().split('\n')[1]);
+  assert(!acceptArgv.includes('--no-mcp'));
   const second=await m.startRun({resumeRunId:first.runId,prompt:'wave 2'}).completion;
   assert.equal(second.status,'completed');
   assert.equal(second.role,'accept_mobile');
@@ -100,6 +108,10 @@ test('resumeRunId inherits role, cwd, sessionId, deviceSerial, model and rejects
   assert.equal(second.model,'test/model-a');
   assert.equal(second.resumedFrom,first.runId);
   assert.equal(readFileSync(second.resultPath,'utf8'),'sid='+first.sessionId);
+
+  // Resuming with a different cwd (e.g. another worktree) is rejected clearly
+  const otherDir=join(dir,'other-wt'); mkdirSync(otherDir);
+  assert.throws(()=>m.startRun({resumeRunId:first.runId,cwd:otherDir,prompt:'wrong wt'}),/Cannot change cwd/);
 
   // Active run cannot be resumed concurrently
   const running=m.startRun({role:'implement_logic',cwd:dir,prompt:'stay-open'});
