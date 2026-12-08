@@ -160,7 +160,7 @@ Overrides are stored in `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profil
 | :--- | :--- | :--- | :--- |
 | `explore_fast` / `explore_broad` / `explore_deep` | Explore | Read-only (`edit,write,bash` excluded), leaf (`no subagents`) | Ephemeral |
 | `implement_logic` / `implement_complex` / `implement_hard` | Implement | Direct edits, leaf (`no subagents`) | Persistent |
-| `review_routine` / `review_deep` | Review | Read-only, leaf, prioritized findings contract | Ephemeral |
+| `review_routine` / `review_deep` | Review | Read-only, leaf, prioritized findings contract | Persistent |
 | `accept_mobile` | Accept | Repo read-only (`edit,write` excluded), `bash` enabled, `deviceSerial` mutex lock | Persistent |
 | `accept_orchestrator` | Accept | Repo read-only (`edit,write` excluded), subagents allowed | Persistent |
 

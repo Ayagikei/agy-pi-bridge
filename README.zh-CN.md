@@ -163,7 +163,7 @@ git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins
 | :--- | :--- | :--- | :--- |
 | `explore_fast` / `explore_broad` / `explore_deep` | 探索 | 只读（排除 `edit,write,bash`）、单层执行（禁用子代理） | Ephemeral |
 | `implement_logic` / `implement_complex` / `implement_hard` | 实现 | 直接修改源码、单层执行（禁用子代理防孤儿挂起） | Persistent |
-| `review_routine` / `review_deep` | 审查 | 只读、单层执行、结构化分级审查契约 | Ephemeral |
+| `review_routine` / `review_deep` | 审查 | 只读、单层执行、结构化分级审查契约 | Persistent |
 | `accept_mobile` | 验收 | 仓库源码只读（排除 `edit,write`，保留 `bash`）、强制 `deviceSerial` 设备互斥锁 | Persistent |
 | `accept_orchestrator` | 验收 | 仓库源码只读（排除 `edit,write`）、允许调度只读验收子代理 | Persistent |
 

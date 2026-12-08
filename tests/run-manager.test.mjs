@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -15,12 +15,14 @@ function fixture(t,body,opts={}){
 }
 async function until(f){const end=Date.now()+6000;while(Date.now()<end){if(await f())return;await sleep(20);}assert.fail('Condition did not become true');}
 test('argv, prompt and authoritative assistant text survive a provider fallback',async t=>{
-  const {dir,m,start}=fixture(t,`const fs=require('fs');const args=process.argv.slice(2);fs.appendFileSync('args',JSON.stringify(args)+'\\n');
+  const {dir,m,start}=fixture(t,`const fs=require('fs');const path=require('path');const args=process.argv.slice(2);fs.appendFileSync('args',JSON.stringify(args)+'\\n');
     if(args.includes('missing')){console.error('Model not found');process.exit(1)}
-    console.log(JSON.stringify({type:'turn_start'}));console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: pass\\n/tmp/demo.webp'}]}}));`);
+    const shot=path.join(process.cwd(),'demo.webp');fs.writeFileSync(shot,'fake-webp');
+    console.log(JSON.stringify({type:'turn_start'}));console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: pass\\n'+shot+'\\n/tmp/does-not-exist-999.png\\n\`.subject.webp\`'}]}}));`);
   m.roleRegistry.upsert({id:'accept_mobile',model:'missing',fallbackModel:'alternate:high',thinking:'medium'});
   const {completion}=start({role:'accept_mobile',deviceSerial:'dev-1',whitelist:['README.md'],extraSystemPrompt:'Extra rules.'});const r=await completion;
-  assert.equal(r.status,'completed');assert.equal(r.turnCount,1);assert.equal(r.fallbackUsed,'alternate:high');assert.deepEqual(r.screenshotPaths,['/tmp/demo.webp']);assert.equal(readFileSync(r.resultPath,'utf8'),'Verdict: pass\n/tmp/demo.webp');
+  const expectedShot=join(realpathSync(dir),'demo.webp');
+  assert.equal(r.status,'completed');assert.equal(r.turnCount,1);assert.equal(r.fallbackUsed,'alternate:high');assert.deepEqual(r.screenshotPaths,[expectedShot]);assert.match(readFileSync(r.resultPath,'utf8'),/^Verdict: pass/);
   const [first,last]=readFileSync(join(dir,'args'),'utf8').trim().split('\n').map(JSON.parse);assert(first.includes('--session-id'));assert.equal(first.at(-2),'--');assert.match(first.at(-1),/^-inspect[\s\S]*README.md[\s\S]*dev-1/);assert(first.includes('--thinking'));assert(!last.includes('--thinking'));assert.match(last[last.indexOf('--append-system-prompt')+1],/Extra rules/);assert(!last[last.indexOf('--exclude-tools')+1].includes('bash'));
   assert.match(readFileSync(r.eventsPath,'utf8'),/bridge_fallback/);assert.equal(m.getRunDetail(r.runId).promptText,first.at(-1));
 });
@@ -158,4 +160,68 @@ test('watchdog treats external build/daemon commands as busy_child instead of fa
   const { run: adbRun } = startAdb({ role: 'implement_logic', idleTimeoutSec: 0.08 });
   await until(() => mAdb.getRun(adbRun.runId).health === 'stalled');
   await mAdb.cancelRun(adbRun.runId);
+});
+test('review_routine defaults to persistent sessions for resumeRunId while keeping read-only --no-mcp', async t => {
+  const { dir, m } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
+    fs.appendFileSync('rev.log', JSON.stringify(args)+'\\n');
+    const sid = args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : null;
+    if (sid) console.error("Warning: No project session found with id '" + sid + "'; creating a new session with that id.");
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: NEEDS_FIX sid='+sid}]}}));`);
+  const r1 = await m.startRun({ role: 'review_routine', cwd: dir, prompt: 'initial review' }).completion;
+  assert.equal(r1.status, 'completed');
+  assert.ok(r1.sessionId);
+  assert.equal(r1.stderrTail, '');
+  const argv1 = JSON.parse(readFileSync(join(dir, 'rev.log'), 'utf8').trim().split('\n')[0]);
+  assert(argv1.includes('--no-mcp'));
+  assert(argv1.includes('--session-id'));
+
+  const r2 = await m.startRun({ resumeRunId: r1.runId, prompt: 're-review after fix' }).completion;
+  assert.equal(r2.status, 'completed');
+  assert.equal(r2.sessionId, r1.sessionId);
+  assert.equal(r2.resumedFrom, r1.runId);
+  // On a resumed run, a missing-session warning is NOT benign and must remain visible.
+  assert.match(r2.stderrTail, /No project session found/);
+});
+test('hard timeout synthesizes structured recovery summary even when interim text or partial deltas exist', async t => {
+  const { dir, m } = fixture(t, `const fs=require('fs');const path=require('path');
+    const args=process.argv.slice(2);
+    const sid=args[args.indexOf('--session-id')+1];
+    console.error("Warning: No project session found with id '" + sid + "'; creating a new session with that id.");
+    const shot=path.join(process.cwd(),'captured_step1.png');
+    fs.writeFileSync(shot,'png-payload');
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Step 1 verified on screen; moving to step 2.'}]}}));
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'t1',toolName:'bash',args:{command:'xcrun simctl io booted screenshot ' + shot}}));
+    console.log(JSON.stringify({type:'tool_execution_end',toolCallId:'t1',toolName:'bash',durationMs:42,isError:false}));
+    console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'t2',toolName:'desk_progress',args:{percent:80,title:'Mobile QA',note:'8/10 shots captured'}}));
+    console.log(JSON.stringify({type:'tool_execution_end',toolCallId:'t2',toolName:'desk_progress',durationMs:2,isError:false}));
+    console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'Checking step 2...'}}));
+    setInterval(()=>{},1000);`);
+  const oldShot = join(dir, 'preexisting_old.png');
+  writeFileSync(oldShot, 'old');
+  const r = await m.startRun({ role: 'accept_mobile', cwd: dir, deviceSerial: 'emu-timeout', prompt: 'long qa', hardTimeoutSec: 0.45 }).completion;
+  assert.equal(r.status, 'failed');
+  assert.equal(r.error, 'Hard timeout exceeded');
+  assert.equal(r.stderrTail, '');
+  const expectedShot = join(realpathSync(dir), 'captured_step1.png');
+  assert.deepEqual(r.screenshotPaths, [expectedShot]);
+  const md = readFileSync(r.resultPath, 'utf8');
+  assert.match(md, /# Run interrupted \(failed\): Hard timeout exceeded/);
+  assert.match(md, /resumeRunId=/);
+  assert.match(md, /80% — Mobile QA — 8\/10 shots captured/);
+  assert.match(md, /Checking step 2\.\.\./);
+  assert.match(md, /captured_step1\.png/);
+  assert(!md.includes('No project session found'));
+});
+test('completed run with empty final text does not fabricate an interrupted report or republish prior interim verdicts', async t => {
+  const { dir, m } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: APPROVE (interim)'}]}}));
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'toolCall',name:'read'}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));`);
+  const r = await m.startRun({ role: 'explore_fast', cwd: dir, prompt: 'quiet' }).completion;
+  assert.equal(r.status, 'completed');
+  assert.equal(r.verdict, '');
+  assert.equal(readFileSync(r.resultPath, 'utf8'), '');
 });

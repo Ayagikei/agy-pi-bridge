@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { JsonlLineSplitter, PiEventTracker } from '../lib/jsonl-stream.mjs';
-import { extractHighlights, formatRunSummaryText } from '../lib/format.mjs';
+import { extractHighlights, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
 
 test('JSONL splits only LF, even across single-byte UTF-8 chunks',()=>{
   const values=[], parser=new JsonlLineSplitter(l=>values.push(JSON.parse(l)));
@@ -14,7 +17,26 @@ test('tracker reconciles blocks with final message, tracks tools and bounds time
   t.consume({type:'tool_execution_start',toolCallId:'x',toolName:'read',args:{path:'x'}});t.consume({type:'tool_execution_end',toolCallId:'x',durationMs:35,isError:true});
   assert.equal(t.timeline.length,80);assert.equal(t.timeline.at(-1).durationMs,35);assert(t.timeline.at(-1).isError);
   t.consume({type:'message_end',message:{role:'assistant',content:[{type:'thinking',thinking:'private'},{type:'text',text:'final'}],usage:{output:7}}});
-  t.consume({type:'agent_settled',aborted:false});assert.equal(t.finalText,'final');assert.deepEqual(t.usage,{output:7});assert(t.settled);
+  t.consume({type:'message_end',message:{role:'assistant',content:[{type:'toolCall',name:'bash'}],usage:{output:8}}});
+  t.consume({type:'tool_execution_start',toolCallId:'p1',toolName:'desk_progress',args:{percent:60,title:'QA',note:'step 6 done'}});
+  t.consume({type:'tool_execution_start',toolCallId:'b1',toolName:'bash',args:{command:'adb exec-out screencap -p > /tmp/cap_01.png; ls -la'}});
+  t.consume({type:'tool_execution_start',toolCallId:'b2',toolName:'bash',args:{command:'xcrun simctl io booted screenshot /tmp/sim_step.png'}});
+  t.consume({type:'tool_execution_start',toolCallId:'b3',toolName:'bash',args:{command:'xcrun simctl io booted screenshot "/tmp/sim shot 2.png"'}});
+  t.consume({type:'tool_execution_start',toolCallId:'r1',toolName:'read',args:{path:'/tmp/my shot.webp'}});
+  t.consume({type:'tool_execution_start',toolCallId:'w1',toolName:'write',args:{path:'/tmp/out.txt',content:'A'.repeat(200000)}});
+  t.consume({type:'tool_execution_start',toolCallId:'m1',toolName:'mcp_shot',args:{device:'sim'}});
+  t.consume({type:'tool_execution_end',toolCallId:'m1',toolName:'mcp_shot',isError:false,result:{content:[{type:'text',text:'Saved /tmp/tool_ret.png'}],screenshotPath:'/tmp/tool_field.webp',details:{imagePath:'/tmp/tool_details.png'}}});
+  t.consume({type:'agent_settled',aborted:false});
+  assert.equal(t.finalText,'');assert.equal(t.lastAssistantText,'final');
+  assert.match(t.lastProgress,/60% — QA — step 6 done/);
+  assert(t.observedImages.has('/tmp/cap_01.png'));
+  assert(t.observedImages.has('/tmp/sim_step.png'));
+  assert(t.observedImages.has('/tmp/sim shot 2.png'));
+  assert(t.observedImages.has('/tmp/my shot.webp'));
+  assert(t.observedImages.has('/tmp/tool_ret.png'));
+  assert(t.observedImages.has('/tmp/tool_field.webp'));
+  assert(t.observedImages.has('/tmp/tool_details.png'));
+  assert.deepEqual(t.usage,{output:8});assert(t.settled);
 });
 test('summaries preserve evidence paths within UTF-8 byte budget and deduplicate identical error text',()=>{
   const h=extractHighlights('Verdict: pass\nP1: example\n`/tmp/my screen.png`');assert.equal(h.findingCount,1);assert.deepEqual(h.screenshotPaths,['/tmp/my screen.png']);
@@ -43,4 +65,38 @@ test('stalled and failed summaries include self-contained recent tools and proce
   });
   assert.match(failed, /Recent tools: edit \(8ms\)/);
   assert.match(failed, /Stderr tail: ECONNRESET upstream timeout/);
+});
+test('extractHighlights filters extension literals, URLs, empty/missing files, and strips benign session warnings', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-fmt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const realShot = join(dir, 'real_shot.png');
+  const multiExtShot = join(dir, 'capture.png.webp');
+  const emptyShot = join(dir, 'empty.png');
+  writeFileSync(realShot, 'png-bytes');
+  writeFileSync(multiExtShot, 'webp-bytes');
+  writeFileSync(emptyShot, '');
+  const report = [
+    '**结论：NEEDS_FIX。**',
+    'Writes `.subject.webp` and `.subject.png` suffixes, ignores https://example.com/a.png.',
+    `Missing: \`${join(dir, 'missing.png')}\`, Empty: \`${emptyShot}\`, Real: \`${realShot}\`, MultiExt: ${multiExtShot}.`,
+  ].join('\n');
+  const unverified = extractHighlights(report);
+  assert.match(unverified.verdict, /结论：NEEDS_FIX/);
+  assert(!unverified.screenshotPaths.includes('.subject.webp'));
+  assert(!unverified.screenshotPaths.includes('.subject.png'));
+  assert(!unverified.screenshotPaths.some(p => p.startsWith('https://')));
+  assert(unverified.screenshotPaths.includes(multiExtShot));
+
+  const verified = extractHighlights(report, { cwd: dir, verifyExists: true });
+  assert.deepEqual(verified.screenshotPaths, [realShot, multiExtShot]);
+
+  // Linear-time guard against huge spaceless payloads (e.g. base64 blobs)
+  const t0 = Date.now();
+  assert.deepEqual(extractHighlights('A'.repeat(120000)).screenshotPaths, []);
+  assert.ok(Date.now() - t0 < 200, 'Expected linear-time image extraction');
+
+  const warn = "Warning: No project session found with id 'abc-123'; creating a new session with that id.\n";
+  assert.equal(stripBenignStderr(warn, { isResumed: false }), '');
+  assert.equal(stripBenignStderr(warn + 'Real error\n', { isResumed: false }), 'Real error');
+  assert.match(stripBenignStderr(warn, { isResumed: true }), /No project session found/);
 });

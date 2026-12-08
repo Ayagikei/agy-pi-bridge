@@ -15,6 +15,10 @@ test('role policies preserve device shell access and reload overrides across reg
   assert(computeEffectiveExcludeTools(a.get('review_deep')).includes('codemode'));
   assert(computeEffectiveExcludeTools(a.get('review_deep')).includes('mcp__*'));
   assert(!computeEffectiveExcludeTools(a.get('accept_mobile')).includes('mcp__*'));
+  assert.equal(a.get('review_routine').sessionMode,'persistent');
+  assert.equal(a.get('review_deep').sessionMode,'persistent');
+  assert.equal(a.get('review_routine').readOnly,true);
+  assert.equal(a.get('explore_fast').sessionMode,'ephemeral');
   a.upsert({id:'review_deep',model:'provider/demo',syncWaitSec:300});assert.equal(b.get('review_deep').model,'provider/demo');assert.equal(b.get('review_deep').syncWaitSec,140);
   a.importProfiles({z:{},a:{sessionMode:'persistent'}});assert.deepEqual(b.list().slice(-2).map(r=>r.id),['a','z']);
   assert.throws(()=>a.delete('review_deep'),/reset/);assert.throws(()=>a.importProfiles([{id:'bad'},{id:'worse',thinking:'wrong'}]),/thinking/);assert.equal(b.get('bad'),null);
