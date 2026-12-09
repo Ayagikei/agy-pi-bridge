@@ -41,6 +41,14 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   assert(!pers.isError);assert.ok(pers.structuredContent.sessionId);
   const resumed=await call('pi_run',{resumeRunId:pers.structuredContent.runId,prompt:'round 2',mode:'sync',syncWaitSec:10});
   assert(!resumed.isError);assert.equal(resumed.structuredContent.sessionId,pers.structuredContent.sessionId);assert.equal(resumed.structuredContent.resumedFrom,pers.structuredContent.runId);
+  // Lazy call_mcp_tool compatibility: JSON-stringified nested fields (tasks, profile, runIds, whitelist) are parsed cleanly
+  const strUpsert=await call('pi_roles',{operation:'upsert',profile:JSON.stringify({id:'lazy_custom',description:'custom via json string',model:'test/m'})});
+  assert(!strUpsert.isError);assert.equal(strUpsert.structuredContent.role.id,'lazy_custom');
+  const strBatch=await call('pi_batch_run',{cwd:dir,tasks:JSON.stringify([{role:'explore_fast',prompt:'s1',whitelist:JSON.stringify(['README.md'])}])});
+  assert(!strBatch.isError);assert.equal(strBatch.structuredContent.runIds.length,1);
+  await cli('wait',...strBatch.structuredContent.runIds);
+  const strStatus=await call('pi_status',{runIds:JSON.stringify(strBatch.structuredContent.runIds)});
+  assert(!strStatus.isError);assert.equal(strStatus.structuredContent.runs.length,1);
 });
 test('MCP framed request counts bytes, not Unicode code units',async t=>{
   const {dir,env}=fixture(t);const p=spawn(process.execPath,['bin/mcp-server.mjs','--state-dir='+dir],{env});const text=JSON.stringify({jsonrpc:'2.0',id:'🧪',method:'ping'});const out=[];p.stdout.on('data',c=>out.push(c));p.stdin.end(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);await once(p,'close');const [header,body]=Buffer.concat(out).toString().split('\r\n\r\n');assert.equal(header,'Content-Length: '+Buffer.byteLength(body));assert.equal(JSON.parse(body).id,'🧪');

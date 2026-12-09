@@ -2,17 +2,19 @@
 
 When `agy-pi-bridge` is enabled, prefer its MCP tools (`agy-pi-bridge_bridge`) over hand-crafting raw `pi -p` shell pipelines.
 
-## MCP Tools
+## Calling Convention & Quick Schemas (`ServerName: "agy-pi-bridge_bridge"`)
 
-- `pi_run`: Dispatch a scoped Pi role (`role`, `cwd`, `prompt`, optional `mode: "auto"|"sync"|"async"`, `syncWaitSec <= 140`, `sessionId`, `resumeRunId`, `whitelist`, `deviceSerial`, `model`, `thinking`).
+Tools ship in lazy mode so they are never dropped by Antigravity's eager-tool budget. Call them directly via `call_mcp_tool(ServerName: "agy-pi-bridge_bridge", ToolName: "<tool>", Arguments: {...})` **without reading `mcp/agy-pi-bridge_bridge/*.json` first** (or invoke `mcp_agy-pi-bridge_bridge_<tool>` directly if exposed eagerly):
+
+- `pi_run`: `{ prompt, role?, cwd?, resumeRunId?, mode?: "auto"|"sync"|"async", syncWaitSec?: <=140, sessionId?, model?, thinking?, deviceSerial?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }`
   - To continue a finished or cancelled persistent run without re-specifying fields, pass `resumeRunId` + the follow-up `prompt` (automatically inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, and `thinking`).
   - Short exploration or routine reviews (<2 min): use `mode: "auto"` (returns the structured result in 1 turn if finished within `syncWaitSec`, or degrades gracefully to `status: "running"` with `runId` and `waitCommand`).
   - Long implementation, deep review, or device acceptance (>2 min): use `mode: "async"` and attach the returned `waitCommand` via a background `run_command` (`WaitMsBeforeAsync: 500`) for zero-polling Reactive Wakeup instead of manual `schedule` polling or `ps`/`tail` checks.
-- `pi_batch_run`: Launch multiple independent roles in parallel (automatically enforces `deviceSerial` exclusivity) and wait via one combined `waitCommand`.
-- `pi_status`: Check live health (`healthy`, `busy_child`, `stalled`), turn/tool counts, elapsed time, and active subprocesses for one or more `runId`s.
-- `pi_result`: Retrieve bounded (`<= 7.5 KB`) structured summary, excerpts, errors, or tool timeline plus `resultPath` for full `read_file` inspection.
-- `pi_cancel`: Cleanly terminate a run's entire process group (`PGID`) and return changed-file snapshot.
-- `pi_roles`: List, inspect, upsert, delete, reset roles, or query `pi --list-models`.
+- `pi_batch_run`: `{ tasks: [{ prompt, role?, cwd?, resumeRunId?, deviceSerial?, model?, thinking?, sessionId?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }], cwd? }` — launch multiple independent roles in parallel (enforces `deviceSerial` exclusivity) and wait via one combined `waitCommand`.
+- `pi_status`: `{ runId?, runIds?: string[] }` — check live health (`healthy`, `busy_child`, `stalled`), turn/tool counts, elapsed time, and active subprocesses (omit IDs to list active and recent runs).
+- `pi_result`: `{ runId, section?: "summary"|"full_excerpt"|"errors"|"timeline", maxChars?: <=7500 }` — retrieve bounded structured summary, excerpts, errors, or tool timeline plus `resultPath` for full `read_file` inspection.
+- `pi_cancel`: `{ runId, reason? }` — cleanly terminate a run's entire process group (`-PGID`) and return incremental changed files.
+- `pi_roles`: `{ operation?: "list"|"get"|"upsert"|"delete"|"reset"|"models", id?, roleId?, profile?, provider?, query?, force?, includeCustom? }` — list, inspect, upsert, delete, reset roles, or query `pi --list-models`.
 
 ## Built-in Role Lanes
 

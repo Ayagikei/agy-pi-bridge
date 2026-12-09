@@ -23,7 +23,7 @@
 
 `agy-pi-bridge` 通过**混合双轨架构**彻底解决这些问题：
 
-1. **强类型 MCP 管控层（`agy-pi-bridge_bridge`）**：提供 6 个急加载工具（`pi_run`、`pi_batch_run`、`pi_status`、`pi_result`、`pi_cancel`、`pi_roles`）。短任务（`mode: "auto"`，`syncWaitSec <= 140`）**1 轮直出结构化结果**；超时不报错、不杀进程，自动平滑降级为异步并返回 `runId` 与 `waitCommand`。
+1. **强类型 MCP 管控层（`agy-pi-bridge_bridge`）**：提供 6 个 MCP 工具（`pi_run`、`pi_batch_run`、`pi_status`、`pi_result`、`pi_cancel`、`pi_roles`），默认采用 Lazy 模式并在 `rules/AGENTS.md` 内联参数签名（不抢占 Antigravity eager 工具预算、不被宿主裁剪、也无需额外读 schema 轮次）。短任务（`mode: "auto"`，`syncWaitSec <= 140`）**1 轮直出结构化结果**；超时不报错、不杀进程，自动平滑降级为异步并返回 `runId` 与 `waitCommand`。
 2. **零轮询事件等待器（`agy-pi wait`）**：复用 Antigravity 原生 `run_command` 后台完成唤醒机制（Reactive Wakeup）。Pi 结束或触发卡死告警的瞬间立即退出并打印精简摘要与本次增量变更文件，零定时轮询。
 3. **流式 `--mode json` + 三层智能看门狗**：严格按 LF 分帧解析 Pi JSONL 事件流，实时追踪轮次、当前工具、重试与子进程树 CPU（自动区分正在编译/跑测试的 `busy_child` 与真正卡死的 `stalled`）；取消或硬超时按进程组（`-PGID`）整树清理，不留孤儿僵尸进程。
 4. **原生主题 Sidecar 侧边栏面板（`sidecar://agy-pi-bridge/bridge/`）**：
@@ -85,7 +85,7 @@ git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins
 
 安装完成后：
 1. 在 Antigravity **Customizations → Installed**（或 `customization://agy-pi-bridge`）中确认 **Pi Agent Bridge** 已启用。
-2. 开启一个**新会话**，即可自动挂载 6 个急加载 MCP 工具与路由规则。
+2. 开启一个**新会话**，即可自动挂载 `agy-pi-bridge_bridge` MCP 工具与路由规则。
 3. 打开侧边栏面板 `sidecar://agy-pi-bridge/bridge/`，可在 **Settings（设置）** 中一键切换为简体中文。
 
 ---

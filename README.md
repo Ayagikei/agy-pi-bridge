@@ -23,7 +23,7 @@ Calling `pi -p` through ad-hoc shell commands works for one-off prompts, but cre
 
 `agy-pi-bridge` solves this with a **hybrid architecture**:
 
-1. **Typed MCP Control Plane (`agy-pi-bridge_bridge`)**: 6 eager tools (`pi_run`, `pi_batch_run`, `pi_status`, `pi_result`, `pi_cancel`, `pi_roles`). Short tasks (`mode: "auto"`, `syncWaitSec <= 140`) complete in **1 turn**; long tasks degrade gracefully to async without killing the run.
+1. **Typed MCP Control Plane (`agy-pi-bridge_bridge`)**: 6 lazy-safe MCP tools (`pi_run`, `pi_batch_run`, `pi_status`, `pi_result`, `pi_cancel`, `pi_roles`) with inline schemas in `rules/AGENTS.md` (zero extra schema-read turns, never truncated by Antigravity eager-tool budgets). Short tasks (`mode: "auto"`, `syncWaitSec <= 140`) complete in **1 turn**; long tasks degrade gracefully to async without killing the run.
 2. **Zero-Polling Event Waiter (`agy-pi wait`)**: Pairs with Antigravity's native background `run_command` Reactive Wakeup. Exits the exact moment Pi finishes (or triggers the stall detector) and prints a concise structured summary + incremental changed files—zero timer loops.
 3. **Streaming `--mode json` + Smart Liveness Watchdog**: Strictly LF-framed JSONL parser tracks turns, active tools, retries, and child process tree CPU (distinguishes `busy_child` builds/tests from truly `stalled` runs), with full `PGID` tree termination on cancel or hard timeout.
 4. **Native Sidecar Panel (`sidecar://agy-pi-bridge/bridge/`)**:
@@ -82,7 +82,7 @@ Clone https://github.com/Ayagikei/agy-pi-bridge.git and run its install.sh (or i
 
 After installation:
 1. Open **Customizations → Installed** (or click `customization://agy-pi-bridge`) and ensure **Pi Agent Bridge** is enabled.
-2. Start a **new conversation** so Antigravity loads the 6 eager MCP tools and plugin routing rules.
+2. Start a **new conversation** so Antigravity loads the `agy-pi-bridge_bridge` MCP tools and plugin routing rules.
 3. Open the sidecar panel via `sidecar://agy-pi-bridge/bridge/` (you can switch between **English** and **简体中文** anytime in the **Settings** tab).
 
 ---

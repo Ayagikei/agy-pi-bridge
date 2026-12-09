@@ -27,7 +27,37 @@ function result(text,structuredContent={},isError=false){
   return value;
 }
 function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath};}
-async function call(name,a,signal){
+function parseJsonField(obj, key, expected) {
+  const val = obj?.[key];
+  if (typeof val !== 'string') return;
+  const trimmed = val.trim();
+  if (!trimmed) return;
+  let parsed;
+  try { parsed = JSON.parse(trimmed); } catch { throw Error(`Invalid JSON string for ${key}`); }
+  if (expected === 'array' ? !Array.isArray(parsed) : (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))) {
+    throw Error(`Expected ${expected} for ${key}`);
+  }
+  obj[key] = parsed;
+}
+function normalizeArgs(name, raw) {
+  const a = raw && typeof raw === 'object' ? { ...raw } : {};
+  if (name === 'pi_run') parseJsonField(a, 'whitelist', 'array');
+  else if (name === 'pi_batch_run') {
+    parseJsonField(a, 'tasks', 'array');
+    if (Array.isArray(a.tasks)) {
+      a.tasks = a.tasks.map(t => {
+        if (!t || typeof t !== 'object') return t;
+        const copy = { ...t };
+        parseJsonField(copy, 'whitelist', 'array');
+        return copy;
+      });
+    }
+  } else if (name === 'pi_status') parseJsonField(a, 'runIds', 'array');
+  else if (name === 'pi_roles') parseJsonField(a, 'profile', 'object');
+  return a;
+}
+async function call(name,rawArgs,signal){
+  const a=normalizeArgs(name,rawArgs);
   const info=await readLiveBridgeInfo(process.env,dir);
   const remote=(path,body)=>callSidecarBridge('/api/'+path,body,{info});
   const state=()=>remote('state');
@@ -94,7 +124,7 @@ async function dispatch(text,framed) {
   try {
     let value;
     switch(method) {
-      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.2'}}; break;
+      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.3'}}; break;
       case 'ping': value={}; break;
       case 'tools/list': value={tools}; break;
       case 'tools/call':

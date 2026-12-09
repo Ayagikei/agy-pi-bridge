@@ -4,27 +4,7 @@
       "command": "node",
       "args": [
         "${PLUGIN_ROOT}/bin/mcp-server.mjs"
-      ],
-      "tools": {
-        "pi_run": {
-          "eager": true
-        },
-        "pi_batch_run": {
-          "eager": true
-        },
-        "pi_status": {
-          "eager": true
-        },
-        "pi_result": {
-          "eager": true
-        },
-        "pi_cancel": {
-          "eager": true
-        },
-        "pi_roles": {
-          "eager": true
-        }
-      }
+      ]
     }
   }
 }

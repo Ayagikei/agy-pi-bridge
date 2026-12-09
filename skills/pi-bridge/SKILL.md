@@ -7,9 +7,9 @@ description: Orchestrate Pi CLI agents from Antigravity with configurable roles,
 
 Use `agy-pi-bridge` to delegate read-only codebase exploration, bounded logic-layer implementation, independent diff review, and multimodal mobile acceptance to Pi CLI without hand-crafting shell pipelines or polling timers.
 
-## Available MCP Tools (`agy-pi-bridge_bridge`)
+## Available MCP Tools (`ServerName: "agy-pi-bridge_bridge"`)
 
-Always pass an explicit absolute workspace path as `cwd`.
+Call via `call_mcp_tool(ServerName: "agy-pi-bridge_bridge", ToolName: "<tool>", Arguments: {...})` directly (no need to read schema JSON files first; or invoke directly if exposed eagerly). Always pass an explicit absolute workspace path as `cwd`.
 
 1. **`pi_run`** — Launch a role with built-in guardrails, streaming `--mode json` tracking, and automatic artifact archival:
    - `role`: Built-in or custom role ID (call `pi_roles(operation: "list")` to inspect).
