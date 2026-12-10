@@ -225,3 +225,48 @@ test('completed run with empty final text does not fabricate an interrupted repo
   assert.equal(r.verdict, '');
   assert.equal(readFileSync(r.resultPath, 'utf8'), '');
 });
+test('allowMcp and allowedMcpServers enable read-only MCP while blocking node_repl and survive resumeRunId', async t => {
+  const { dir, m } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
+    fs.appendFileSync('mcp-argv.log', JSON.stringify(args)+'\\n');
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'triage ok'}]}}));`);
+  const r1 = await m.startRun({ role: 'review_routine', cwd: dir, prompt: 'check crashlytics', allowedMcpServers: ['firebase', 'app-store-connect'] }).completion;
+  assert.equal(r1.status, 'completed');
+  assert.equal(r1.allowMcp, true);
+  assert.deepEqual(r1.allowedMcpServers, ['firebase', 'app-store-connect']);
+  const argv1 = JSON.parse(readFileSync(join(dir, 'mcp-argv.log'), 'utf8').trim().split('\n')[0]);
+  assert(!argv1.includes('--no-mcp'));
+  const excl1 = argv1[argv1.indexOf('--exclude-tools') + 1].split(',');
+  assert(excl1.includes('edit') && excl1.includes('write') && excl1.includes('bash') && excl1.includes('codemode'));
+  assert(excl1.includes('mcp__node_repl') && excl1.includes('mcp__node_repl__*'));
+  assert(!excl1.includes('mcp') && !excl1.includes('mcp__*'));
+  assert.match(argv1[argv1.indexOf('--append-system-prompt') + 1], /firebase, app-store-connect/);
+
+  // Resuming inherits allowMcp + allowedMcpServers automatically
+  const r2 = await m.startRun({ resumeRunId: r1.runId, prompt: 'follow up' }).completion;
+  assert.equal(r2.allowMcp, true);
+  assert.deepEqual(r2.allowedMcpServers, ['firebase', 'app-store-connect']);
+  const argv2 = JSON.parse(readFileSync(join(dir, 'mcp-argv.log'), 'utf8').trim().split('\n')[1]);
+  assert(!argv2.includes('--no-mcp'));
+
+  // Explicitly disabling MCP on a non-readOnly role passes --no-mcp and excludes mcp__*
+  const r3 = await m.startRun({ role: 'implement_logic', cwd: dir, prompt: 'offline edit', allowMcp: false }).completion;
+  assert.equal(r3.allowMcp, false);
+  const argv3 = JSON.parse(readFileSync(join(dir, 'mcp-argv.log'), 'utf8').trim().split('\n')[2]);
+  assert(argv3.includes('--no-mcp'));
+  assert(argv3[argv3.indexOf('--exclude-tools') + 1].split(',').includes('mcp__*'));
+
+  // Resuming a no-MCP run with whitespace-only allowedMcpServers keeps MCP disabled
+  const r3b = await m.startRun({ resumeRunId: r3.runId, prompt: 'still no mcp', allowedMcpServers: ['  '] }).completion;
+  assert.equal(r3b.allowMcp, false);
+  assert.deepEqual(r3b.allowedMcpServers, []);
+  const argv3b = JSON.parse(readFileSync(join(dir, 'mcp-argv.log'), 'utf8').trim().split('\n')[3]);
+  assert(argv3b.includes('--no-mcp'));
+
+  // Resuming a no-MCP run with explicit allowedMcpServers enables MCP and passes scope prompt
+  const r4 = await m.startRun({ resumeRunId: r3.runId, prompt: 'now inspect firebase', allowedMcpServers: ['firebase'] }).completion;
+  assert.equal(r4.allowMcp, true);
+  assert.deepEqual(r4.allowedMcpServers, ['firebase']);
+  const argv4 = JSON.parse(readFileSync(join(dir, 'mcp-argv.log'), 'utf8').trim().split('\n')[4]);
+  assert(!argv4.includes('--no-mcp'));
+  assert.match(argv4[argv4.indexOf('--append-system-prompt') + 1], /firebase/);
+});

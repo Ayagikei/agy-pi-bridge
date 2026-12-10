@@ -8,8 +8,8 @@ import { formatRunSummaryText, truncateText } from '../lib/format.mjs';
 const dir=getSharedStateDir(process.env,process.argv.find(a=>a.startsWith('--state-dir='))?.slice(12));
 let manager; const local=()=>manager ??= new PiRunManager({stateDir:dir,detachedRuns:true});
 const requests=new Map();
-const str={type:'string'}, num={type:'number'}, strings={type:'array',items:str};
-const task={role:str,cwd:str,prompt:str,resumeRunId:str,mode:{enum:['auto','sync','async']},syncWaitSec:num,model:str,thinking:str,deviceSerial:str,sessionId:str,extraSystemPrompt:str,whitelist:strings,label:str,idleTimeoutSec:num,softTimeoutSec:num,hardTimeoutSec:num};
+const str={type:'string'}, num={type:'number'}, bool={type:'boolean'}, strings={type:'array',items:str};
+const task={role:str,cwd:str,prompt:str,resumeRunId:str,mode:{enum:['auto','sync','async']},syncWaitSec:num,model:str,thinking:str,allowMcp:bool,allowedMcpServers:strings,deviceSerial:str,sessionId:str,extraSystemPrompt:str,whitelist:strings,label:str,idleTimeoutSec:num,softTimeoutSec:num,hardTimeoutSec:num};
 function tool(name,description,properties,required=[]){return {name,description,inputSchema:{type:'object',properties,required}};}
 const tools=[
   tool('pi_run','Start Pi with a role (or resume a finished persistent run via resumeRunId, inheriting role/cwd/sessionId/deviceSerial). A wait deadline returns the running ID without cancelling it.',task,['prompt']),
@@ -39,21 +39,39 @@ function parseJsonField(obj, key, expected) {
   }
   obj[key] = parsed;
 }
+function parseBoolField(obj, key) {
+  const val = obj?.[key];
+  if (typeof val !== 'string') return;
+  const lower = val.trim().toLowerCase();
+  if (lower === 'true') obj[key] = true;
+  else if (lower === 'false') obj[key] = false;
+}
 function normalizeArgs(name, raw) {
   const a = raw && typeof raw === 'object' ? { ...raw } : {};
-  if (name === 'pi_run') parseJsonField(a, 'whitelist', 'array');
-  else if (name === 'pi_batch_run') {
+  if (name === 'pi_run') {
+    parseJsonField(a, 'whitelist', 'array');
+    parseJsonField(a, 'allowedMcpServers', 'array');
+    parseBoolField(a, 'allowMcp');
+  } else if (name === 'pi_batch_run') {
     parseJsonField(a, 'tasks', 'array');
     if (Array.isArray(a.tasks)) {
       a.tasks = a.tasks.map(t => {
         if (!t || typeof t !== 'object') return t;
         const copy = { ...t };
         parseJsonField(copy, 'whitelist', 'array');
+        parseJsonField(copy, 'allowedMcpServers', 'array');
+        parseBoolField(copy, 'allowMcp');
         return copy;
       });
     }
   } else if (name === 'pi_status') parseJsonField(a, 'runIds', 'array');
-  else if (name === 'pi_roles') parseJsonField(a, 'profile', 'object');
+  else if (name === 'pi_roles') {
+    parseJsonField(a, 'profile', 'object');
+    if (a.profile && typeof a.profile === 'object') {
+      parseJsonField(a.profile, 'allowedMcpServers', 'array');
+      parseBoolField(a.profile, 'allowMcp');
+    }
+  }
   return a;
 }
 async function call(name,rawArgs,signal){
@@ -76,12 +94,13 @@ async function call(name,rawArgs,signal){
   if(name==='pi_result'){
     const r=info?(await remote('runs/'+encodeURIComponent(a.runId))).detail:local().getRunDetail(a.runId);if(!r)throw Error('Unknown run');
     const maxChars=Math.min(7500,a.maxChars ?? 6000), section=a.section || 'summary';
-    const timeline=r.timeline.slice(-15).map(t=>`${t.toolName || t.type}${t.durationMs!=null?` (${t.durationMs}ms)`:''}${t.isError?' [error]':''}`).join('\n');
+    const toolEvents=(r.timeline || []).filter(t=>t.type!=='assistant_message');
+    const timeline=toolEvents.slice(-15).map(t=>`${t.toolName || t.type}${t.durationMs!=null?` (${t.durationMs}ms)`:''}${t.isError?' [error]':''}`).join('\n');
     let body;
     if(section==='timeline') body=timeline || 'No timeline events.';
     else if(section==='errors') body=[r.error && `Error: ${r.error}`, r.stderrTail && `Stderr:\n${r.stderrTail}`, `Result: ${r.resultPath}`].filter(Boolean).join('\n\n') || 'No errors recorded.';
     else if(section==='full_excerpt') body=[`Result: ${r.resultPath}`, r.resultText || r.excerpt || '(empty)'].join('\n\n');
-    else body=[formatRunSummaryText(r,{maxChars}), timeline && 'Timeline:\n'+r.timeline.slice(-8).map(t=>`${t.toolName || t.type}${t.isError?' (error)':''}`).join(', ')].filter(Boolean).join('\n');
+    else body=[formatRunSummaryText(r,{maxChars}), timeline && 'Timeline:\n'+toolEvents.slice(-8).map(t=>`${t.toolName || t.type}${t.isError?' (error)':''}`).join(', ')].filter(Boolean).join('\n');
     return result(truncateText(body,maxChars),compact(r));
   }
   if(name!=='pi_roles')throw Error(`Unknown tool: ${name}`);
@@ -124,7 +143,7 @@ async function dispatch(text,framed) {
   try {
     let value;
     switch(method) {
-      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.3'}}; break;
+      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.4'}}; break;
       case 'ping': value={}; break;
       case 'tools/list': value={tools}; break;
       case 'tools/call':

@@ -1,7 +1,7 @@
 {
   "name": "agy-pi-bridge",
   "displayName": "Pi Agent Bridge",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Structured Pi CLI agent orchestration for Antigravity with configurable roles, sync/async dispatch, zero-polling event wait, streaming liveness watchdog, and a visual Roles Studio sidecar panel.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

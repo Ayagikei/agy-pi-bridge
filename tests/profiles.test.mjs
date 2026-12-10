@@ -18,7 +18,31 @@ test('role policies preserve device shell access and reload overrides across reg
   assert.equal(a.get('review_routine').sessionMode,'persistent');
   assert.equal(a.get('review_deep').sessionMode,'persistent');
   assert.equal(a.get('review_routine').readOnly,true);
+  assert.equal(a.get('review_routine').allowMcp,false);
+  assert.equal(a.get('accept_mobile').allowMcp,true);
   assert.equal(a.get('explore_fast').sessionMode,'ephemeral');
+  const roMcpExcludes=computeEffectiveExcludeTools(a.get('review_deep'),{allowedMcpServers:['firebase']});
+  assert(roMcpExcludes.includes('bash'));
+  assert(roMcpExcludes.includes('codemode'));
+  assert(roMcpExcludes.includes('mcp__node_repl'));
+  assert(roMcpExcludes.includes('mcp__node_repl__*'));
+  assert(!roMcpExcludes.includes('mcp'));
+  assert(!roMcpExcludes.includes('mcp__*'));
+  const acceptNoMcp=computeEffectiveExcludeTools(a.get('accept_mobile'),{allowMcp:false});
+  assert(acceptNoMcp.includes('mcp__*'));
+  a.upsert({id:'custom_rw',readOnly:false});assert.equal(b.get('custom_rw').allowMcp,true);b.delete('custom_rw');
+  // Explicit allowMcp: false clears stale allowedMcpServers on merge
+  a.upsert({id:'review_routine',allowMcp:true,allowedMcpServers:['firebase']});
+  assert.equal(b.get('review_routine').allowMcp,true);
+  a.upsert({id:'review_routine',allowMcp:false});
+  assert.equal(b.get('review_routine').allowMcp,false);
+  assert.deepEqual(b.get('review_routine').allowedMcpServers,[]);
+  assert(computeEffectiveExcludeTools(b.get('review_routine')).includes('mcp__*'));
+  // Legacy built-in override setting readOnly: true without explicit allowMcp defaults MCP off
+  a.upsert({id:'implement_logic',readOnly:true});
+  assert.equal(b.get('implement_logic').allowMcp,false);
+  assert(computeEffectiveExcludeTools(b.get('implement_logic')).includes('mcp__*'));
+  b.reset('review_routine');b.reset('implement_logic');
   a.upsert({id:'review_deep',model:'provider/demo',syncWaitSec:300});assert.equal(b.get('review_deep').model,'provider/demo');assert.equal(b.get('review_deep').syncWaitSec,140);
   a.importProfiles({z:{},a:{sessionMode:'persistent'}});assert.deepEqual(b.list().slice(-2).map(r=>r.id),['a','z']);
   assert.throws(()=>a.delete('review_deep'),/reset/);assert.throws(()=>a.importProfiles([{id:'bad'},{id:'worse',thinking:'wrong'}]),/thinking/);assert.equal(b.get('bad'),null);

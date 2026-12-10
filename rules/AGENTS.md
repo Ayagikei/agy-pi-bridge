@@ -6,11 +6,11 @@ When `agy-pi-bridge` is enabled, prefer its MCP tools (`agy-pi-bridge_bridge`) o
 
 Tools ship in lazy mode so they are never dropped by Antigravity's eager-tool budget. Call them directly via `call_mcp_tool(ServerName: "agy-pi-bridge_bridge", ToolName: "<tool>", Arguments: {...})` **without reading `mcp/agy-pi-bridge_bridge/*.json` first** (or invoke `mcp_agy-pi-bridge_bridge_<tool>` directly if exposed eagerly):
 
-- `pi_run`: `{ prompt, role?, cwd?, resumeRunId?, mode?: "auto"|"sync"|"async", syncWaitSec?: <=140, sessionId?, model?, thinking?, deviceSerial?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }`
-  - To continue a finished or cancelled persistent run without re-specifying fields, pass `resumeRunId` + the follow-up `prompt` (automatically inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, and `thinking`).
+- `pi_run`: `{ prompt, role?, cwd?, resumeRunId?, mode?: "auto"|"sync"|"async", syncWaitSec?: <=140, sessionId?, model?, thinking?, allowMcp?: boolean, allowedMcpServers?: string[], deviceSerial?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }`
+  - To continue a finished or cancelled persistent run without re-specifying fields, pass `resumeRunId` + the follow-up `prompt` (automatically inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, `thinking`, and `allowMcp`/`allowedMcpServers`).
   - Short exploration or routine reviews (<2 min): use `mode: "auto"` (returns the structured result in 1 turn if finished within `syncWaitSec`, or degrades gracefully to `status: "running"` with `runId` and `waitCommand`).
   - Long implementation, deep review, or device acceptance (>2 min): use `mode: "async"` and attach the returned `waitCommand` via a background `run_command` (`WaitMsBeforeAsync: 500`) for zero-polling Reactive Wakeup instead of manual `schedule` polling or `ps`/`tail` checks.
-- `pi_batch_run`: `{ tasks: [{ prompt, role?, cwd?, resumeRunId?, deviceSerial?, model?, thinking?, sessionId?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }], cwd? }` — launch multiple independent roles in parallel (enforces `deviceSerial` exclusivity) and wait via one combined `waitCommand`.
+- `pi_batch_run`: `{ tasks: [{ prompt, role?, cwd?, resumeRunId?, deviceSerial?, model?, thinking?, allowMcp?: boolean, allowedMcpServers?: string[], sessionId?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }], cwd? }` — launch multiple independent roles in parallel (enforces `deviceSerial` exclusivity) and wait via one combined `waitCommand`.
 - `pi_status`: `{ runId?, runIds?: string[] }` — check live health (`healthy`, `busy_child`, `stalled`), turn/tool counts, elapsed time, and active subprocesses (omit IDs to list active and recent runs).
 - `pi_result`: `{ runId, section?: "summary"|"full_excerpt"|"errors"|"timeline", maxChars?: <=7500 }` — retrieve bounded structured summary, excerpts, errors, or tool timeline plus `resultPath` for full `read_file` inspection.
 - `pi_cancel`: `{ runId, reason? }` — cleanly terminate a run's entire process group (`-PGID`) and return incremental changed files.
@@ -28,6 +28,6 @@ Tools ship in lazy mode so they are never dropped by Antigravity's eager-tool bu
 ## Guardrails
 
 - Keep UI/visual/creative implementation in Antigravity rather than Pi logic workers.
-- Read-only roles (`explore_*`, `review_*`) automatically disable `bash` and MCP (`--no-mcp` + `codemode,mcp,mcp__*`); when requesting a diff review, pass changed file paths or an exported diff file path in `prompt`.
+- Read-only roles (`explore_*`, `review_*`) default to `allowMcp: false` (`--no-mcp` + excludes `edit,write,bash,codemode,mcp,mcp__*`). For read-only inspection that needs external MCP (e.g. Firebase Crashlytics / ASC), pass `allowMcp: true` or `allowedMcpServers: ["firebase"]` (hard guardrails still block `edit,write,bash,codemode,mcp__node_repl,mcp__node_repl__*`; `allowedMcpServers` acts as a prompt scope hint). When requesting a diff review, pass changed file paths or an exported diff file path in `prompt`.
 - `agy-pi wait` exit codes: `0` = completed, `1` = failed, `124` = `stalled` liveness alert (process kept alive; output already includes recent tools and process-tree diagnostics for immediate decision), `130` = cancelled.
 - Surface `[Pi Bridge](sidecar://agy-pi-bridge/bridge/)` when the user wants to monitor live runs or visually edit roles in Roles Studio.

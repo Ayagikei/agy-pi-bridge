@@ -49,6 +49,13 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   await cli('wait',...strBatch.structuredContent.runIds);
   const strStatus=await call('pi_status',{runIds:JSON.stringify(strBatch.structuredContent.runIds)});
   assert(!strStatus.isError);assert.equal(strStatus.structuredContent.runs.length,1);
+  // allowMcp / allowedMcpServers work through lazy JSON-stringified MCP args and CLI flags
+  const mcpRo=await call('pi_run',{role:'explore_fast',cwd:dir,prompt:'check mcp',allowMcp:'true',allowedMcpServers:JSON.stringify(['firebase']),mode:'sync',syncWaitSec:10});
+  assert(!mcpRo.isError);
+  const tlRes=await call('pi_result',{runId:mcpRo.structuredContent.runId,section:'timeline'});
+  assert(!tlRes.isError);assert(!tlRes.content[0].text.includes('assistant'));
+  const cliMcp=JSON.parse((await cli('run','--role','explore_fast','--cwd',dir,'--prompt','cli mcp','--allowed-mcp-servers','firebase,asc','--mode','sync','--sync-wait-sec','10')).stdout);
+  assert.equal(cliMcp.run.allowMcp,true);assert.deepEqual(cliMcp.run.allowedMcpServers,['firebase','asc']);
 });
 test('MCP framed request counts bytes, not Unicode code units',async t=>{
   const {dir,env}=fixture(t);const p=spawn(process.execPath,['bin/mcp-server.mjs','--state-dir='+dir],{env});const text=JSON.stringify({jsonrpc:'2.0',id:'🧪',method:'ping'});const out=[];p.stdout.on('data',c=>out.push(c));p.stdin.end(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);await once(p,'close');const [header,body]=Buffer.concat(out).toString().split('\r\n\r\n');assert.equal(header,'Content-Length: '+Buffer.byteLength(body));assert.equal(JSON.parse(body).id,'🧪');

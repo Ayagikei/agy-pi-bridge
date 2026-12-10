@@ -16,7 +16,7 @@ Call via `call_mcp_tool(ServerName: "agy-pi-bridge_bridge", ToolName: "<tool>", 
    - `cwd`: Absolute path to the workspace or worktree.
    - `prompt`: Self-contained task prompt.
    - `mode`: `"auto"` (default; waits up to `syncWaitSec <= 140` and gracefully degrades to async `runId` + `waitCommand` without killing), `"sync"`, or `"async"` (returns immediately).
-   - Optional overrides: `resumeRunId` (one-shot resume of a finished/cancelled persistent run — auto-inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, `thinking`, so `role` and `cwd` can be omitted), `sessionId` (explicit Pi session), `whitelist` (files allowed to edit), `deviceSerial` (required for `accept_mobile`; enforces device mutex), `model`, `thinking`, `label`, `idleTimeoutSec`, `hardTimeoutSec`, `extraSystemPrompt`.
+   - Optional overrides: `resumeRunId` (one-shot resume of a finished/cancelled persistent run — auto-inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, `thinking`, `allowMcp`, `allowedMcpServers`, so `role` and `cwd` can be omitted), `allowMcp` (enable external MCP on `readOnly` roles while still hard-blocking `edit/write/bash/codemode/mcp__node_repl*`), `allowedMcpServers` (optional server-name prompt scope hint, e.g. `["firebase"]`; implies `allowMcp: true`), `sessionId` (explicit Pi session), `whitelist` (files allowed to edit), `deviceSerial` (required for `accept_mobile`; enforces device mutex), `model`, `thinking`, `label`, `idleTimeoutSec`, `hardTimeoutSec`, `extraSystemPrompt`.
 
 2. **`pi_batch_run`** — Start multiple independent tasks concurrently in one call (rejects duplicate `deviceSerial` before spawning) and receive one aggregated `waitCommand`.
 

@@ -27,9 +27,9 @@ Calling `pi -p` through ad-hoc shell commands works for one-off prompts, but cre
 2. **Zero-Polling Event Waiter (`agy-pi wait`)**: Pairs with Antigravity's native background `run_command` Reactive Wakeup. Exits the exact moment Pi finishes (or triggers the stall detector) and prints a concise structured summary + incremental changed files—zero timer loops.
 3. **Streaming `--mode json` + Smart Liveness Watchdog**: Strictly LF-framed JSONL parser tracks turns, active tools, retries, and child process tree CPU (distinguishes `busy_child` builds/tests from truly `stalled` runs), with full `PGID` tree termination on cancel or hard timeout.
 4. **Native Sidecar Panel (`sidecar://agy-pi-bridge/bridge/`)**:
-   - **Runs**: Live run monitor, tool execution timeline, incremental changed files, Quick Run drawer, Cancel & Send to Chat.
-   - **Roles Studio**: Visually create, edit, duplicate, reset, or import/export role profiles with local `pi --list-models` autocomplete—persisted live to `profiles.json`.
-   - **Settings**: English / 简体中文 switcher (default English, persisted across sessions), polling cadence, runtime diagnostics, maintenance actions, and one-click Agent Role Setup prompt handoff.
+   - **Runs**: Live run monitor, activity timeline (tool calls + optional Pi text output & live streaming), collapsible Task Prompt preview, incremental changed files, Quick Run drawer, Resume, Cancel & Send to Chat.
+   - **Roles Studio**: Visually create, edit, duplicate, reset, or import/export role profiles with local `pi --list-models` autocomplete and `Allow External MCP` read-only guardrails—persisted live to `profiles.json`.
+   - **Settings**: English / 简体中文 switcher (default English, persisted across sessions), toggle Task Prompt & Pi Text Output visibility in Run Details, polling cadence, runtime diagnostics, maintenance actions, and one-click Agent Role Setup prompt handoff.
 5. **1x Quota Friendly**: Contains no Antigravity custom/plugin `agents/*.md` definitions; only MCP, CLI, rules, skill, and sidecar.
 
 ---

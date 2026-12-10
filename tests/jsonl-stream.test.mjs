@@ -13,11 +13,13 @@ test('JSONL splits only LF, even across single-byte UTF-8 chunks',()=>{
 test('tracker reconciles blocks with final message, tracks tools and bounds timeline',()=>{
   const t=new PiEventTracker(); const update=(type,contentIndex,value)=>t.consume({type:'message_update',assistantMessageEvent:{type,contentIndex,...value}});
   update('text_delta',1,{delta:'B'});update('text_delta',0,{delta:'a'});update('text_end',0,{content:'A'});assert.equal(t.partialText,'A\nB');
-  for(let i=0;i<100;i++)t.consume({type:'compaction_start'});
+  for(let i=0;i<140;i++)t.consume({type:'compaction_start'});
   t.consume({type:'tool_execution_start',toolCallId:'x',toolName:'read',args:{path:'x'}});t.consume({type:'tool_execution_end',toolCallId:'x',durationMs:35,isError:true});
-  assert.equal(t.timeline.length,80);assert.equal(t.timeline.at(-1).durationMs,35);assert(t.timeline.at(-1).isError);
+  assert.equal(t.timeline.length,120);assert.equal(t.timeline.at(-1).durationMs,35);assert(t.timeline.at(-1).isError);
   t.consume({type:'message_end',message:{role:'assistant',content:[{type:'thinking',thinking:'private'},{type:'text',text:'final'}],usage:{output:7}}});
   t.consume({type:'message_end',message:{role:'assistant',content:[{type:'toolCall',name:'bash'}],usage:{output:8}}});
+  assert.equal(t.timeline.filter(ev=>ev.type==='assistant_message').length,1);
+  assert.equal(t.timeline.find(ev=>ev.type==='assistant_message').detail,'final');
   t.consume({type:'tool_execution_start',toolCallId:'p1',toolName:'desk_progress',args:{percent:60,title:'QA',note:'step 6 done'}});
   t.consume({type:'tool_execution_start',toolCallId:'b1',toolName:'bash',args:{command:'adb exec-out screencap -p > /tmp/cap_01.png; ls -la'}});
   t.consume({type:'tool_execution_start',toolCallId:'b2',toolName:'bash',args:{command:'xcrun simctl io booted screenshot /tmp/sim_step.png'}});
@@ -37,6 +39,13 @@ test('tracker reconciles blocks with final message, tracks tools and bounds time
   assert(t.observedImages.has('/tmp/tool_field.webp'));
   assert(t.observedImages.has('/tmp/tool_details.png'));
   assert.deepEqual(t.usage,{output:8});assert(t.settled);
+  const longText = 'X'.repeat(1500);
+  t.consume({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'streaming'}});
+  assert.equal(t.isStreaming,true);
+  t.consume({type:'message_end',message:{role:'assistant',content:[{type:'text',text:longText}]}});
+  assert.equal(t.isStreaming,false);
+  const longEv = t.timeline.at(-1);
+  assert.equal(longEv.type,'assistant_message');assert.equal(longEv.truncated,true);assert(longEv.detail.endsWith('…'));assert(longEv.detail.length<=1200);
 });
 test('summaries preserve evidence paths within UTF-8 byte budget and deduplicate identical error text',()=>{
   const h=extractHighlights('Verdict: pass\nP1: example\n`/tmp/my screen.png`');assert.equal(h.findingCount,1);assert.deepEqual(h.screenshotPaths,['/tmp/my screen.png']);
@@ -50,7 +59,7 @@ test('stalled and failed summaries include self-contained recent tools and proce
     startedAt:Date.now()-300000, lastActivityAt:Date.now()-245000, sessionId:'sess-9',
     resultPath:'/a/r.md', eventsPath:'/a/e.jsonl',
     processTree:{ alive:true, totalCpu:0, childCount:1, activeChildren:[] },
-    timeline:[{ toolName:'read', durationMs:12 }, { toolName:'bash', durationMs:450, isError:true }],
+    timeline:[{ toolName:'read', durationMs:12 }, { type:'assistant_message', label:'assistant', detail:'thinking aloud' }, { toolName:'bash', durationMs:450, isError:true }],
   });
   assert.match(stalled, /session=sess-9/);
   assert.match(stalled, /Idle: \d+s since last event/);

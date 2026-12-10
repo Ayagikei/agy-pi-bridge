@@ -67,16 +67,24 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     assert.equal(st.piVersion, '1.7.0-mock');
     assert.equal(st.roles.length, 10);
     assert.equal(st.settings.language, 'en');
+    assert.equal(st.settings.showPrompt, true);
+    assert.equal(st.settings.showAssistantOutput, true);
     assert.ok(st.profilesPath.endsWith('profiles.json'));
 
     const savedSet = await (await fetch(`${base}/api/settings`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ language: 'zh-CN', activePollMs: 2000, idlePollMs: 10000 }),
+      body: JSON.stringify({ language: 'zh-CN', activePollMs: 2000, idlePollMs: 10000, showPrompt: false, showAssistantOutput: false }),
     })).json();
-    assert.deepEqual(savedSet.settings, { language: 'zh-CN', activePollMs: 2000, idlePollMs: 10000 });
+    assert.deepEqual(savedSet.settings, { language: 'zh-CN', activePollMs: 2000, idlePollMs: 10000, showPrompt: false, showAssistantOutput: false });
     const st2 = await (await fetch(`${base}/api/state`, { headers })).json();
     assert.equal(st2.settings.language, 'zh-CN');
+    assert.equal(st2.settings.showPrompt, false);
+    assert.equal(st2.settings.showAssistantOutput, false);
+    const badSetRes = await fetch(`${base}/api/settings`, {
+      method: 'POST', headers, body: JSON.stringify({ showPrompt: 'yes' }),
+    });
+    assert.equal(badSetRes.status, 400);
 
     const modelsRes = await (await fetch(`${base}/api/models?force=1`, { headers })).json();
     assert.deepEqual(modelsRes.models, ['openai/gpt-5', 'openai/gpt-5-mini']);
@@ -89,7 +97,7 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     const firstChunk = await reader.read();
     assert.match(Buffer.from(firstChunk.value).toString('utf8'), /: connected/);
 
-    // Upsert custom role
+    // Upsert custom role (read-only with allowedMcpServers)
     const up = await (await fetch(`${base}/api/roles/upsert`, {
       method: 'POST',
       headers,
@@ -102,12 +110,16 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
           model: 'openai/gpt-5',
           thinking: 'high',
           readOnly: true,
+          allowMcp: true,
+          allowedMcpServers: ['firebase'],
           allowSubagents: false,
         },
       }),
     })).json();
     assert.equal(up.role.id, 'security_audit');
     assert.equal(up.role.builtin, false);
+    assert.equal(up.role.allowMcp, true);
+    assert.deepEqual(up.role.allowedMcpServers, ['firebase']);
     assert.equal(up.roles.length, 11);
 
     // SSE received roles change event
@@ -150,7 +162,11 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     assert.equal(started.run.verdict, 'Verdict: APPROVE');
 
     const detail = await (await fetch(`${base}/api/runs/${started.run.runId}`, { headers })).json();
-    assert.equal(detail.detail.timeline.length, 1);
+    assert.equal(detail.detail.timeline.length, 2);
+    assert.equal(detail.detail.timeline[0].toolName, 'read');
+    assert.equal(detail.detail.timeline[1].type, 'assistant_message');
+    assert.match(detail.detail.timeline[1].detail, /APPROVE/);
+    assert.match(detail.detail.promptText, /Check diff/);
     assert.match(detail.detail.resultText, /APPROVE/);
 
     const cleared = await (await fetch(`${base}/api/runs/clear-history`, { method: 'POST', headers, body: '{}' })).json();

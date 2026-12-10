@@ -23,14 +23,16 @@ export async function createBridgeSidecarServer({ port=0, token=process.env.ANTI
   const bridgeToken=randomBytes(32).toString('hex'), secrets=[bridgeToken,token].filter(Boolean).map(v=>Buffer.from(v));
   const roles=runManager.roleRegistry, clients=new Set();
   const settingsPath=join(stateDir,'settings.json');
-  const defaultSettings={language:'en',activePollMs:1500,idlePollMs:5000};
+  const defaultSettings={language:'en',activePollMs:1500,idlePollMs:5000,showPrompt:true,showAssistantOutput:true};
   function readSettings() {
     try {
       const raw=JSON.parse(readFileSync(settingsPath,'utf8'));
       const language=['en','zh-CN'].includes(raw?.language)?raw.language:'en';
       const activePollMs=Number.isFinite(raw?.activePollMs)?Math.min(10000,Math.max(500,Math.round(raw.activePollMs))):1500;
       const idlePollMs=Number.isFinite(raw?.idlePollMs)?Math.min(60000,Math.max(1500,Math.round(raw.idlePollMs))):5000;
-      return {language,activePollMs,idlePollMs};
+      const showPrompt=typeof raw?.showPrompt==='boolean'?raw.showPrompt:true;
+      const showAssistantOutput=typeof raw?.showAssistantOutput==='boolean'?raw.showAssistantOutput:true;
+      return {language,activePollMs,idlePollMs,showPrompt,showAssistantOutput};
     } catch { return {...defaultSettings}; }
   }
   function saveSettings(patch={}) {
@@ -50,6 +52,14 @@ export async function createBridgeSidecarServer({ port=0, token=process.env.ANTI
       const n=Number(patch.idlePollMs);
       if (!Number.isFinite(n) || n<1500 || n>60000) throw invalid('idlePollMs must be between 1500 and 60000');
       next.idlePollMs=Math.round(n);
+    }
+    if ('showPrompt' in patch) {
+      if (typeof patch.showPrompt!=='boolean') throw invalid('showPrompt must be boolean');
+      next.showPrompt=patch.showPrompt;
+    }
+    if ('showAssistantOutput' in patch) {
+      if (typeof patch.showAssistantOutput!=='boolean') throw invalid('showAssistantOutput must be boolean');
+      next.showAssistantOutput=patch.showAssistantOutput;
     }
     writeJson(settingsPath,next);
     return next;

@@ -27,9 +27,9 @@
 2. **零轮询事件等待器（`agy-pi wait`）**：复用 Antigravity 原生 `run_command` 后台完成唤醒机制（Reactive Wakeup）。Pi 结束或触发卡死告警的瞬间立即退出并打印精简摘要与本次增量变更文件，零定时轮询。
 3. **流式 `--mode json` + 三层智能看门狗**：严格按 LF 分帧解析 Pi JSONL 事件流，实时追踪轮次、当前工具、重试与子进程树 CPU（自动区分正在编译/跑测试的 `busy_child` 与真正卡死的 `stalled`）；取消或硬超时按进程组（`-PGID`）整树清理，不留孤儿僵尸进程。
 4. **原生主题 Sidecar 侧边栏面板（`sidecar://agy-pi-bridge/bridge/`）**：
-   - **运行监控（Runs）**：实时任务列表、工具时间线、本次增量变更文件、快速试跑（Quick Run）、一键取消与结果发回聊天。
-   - **角色编辑器（Roles Studio）**：可视化新增、编辑、复制、重置、JSON 导入导出角色预设，支持拉取本机 `pi --list-models` 自动补全，保存后写入 `profiles.json` 对 MCP 与 CLI 实时生效。
-   - **设置页（Settings）**：默认英文，支持一键切换简体中文并跨会话持久保存；支持调整轮询间隔、查看运行环境与目录路径、清理历史，并内置一键发送给 Agent 的角色配置引导 Prompt。
+   - **运行监控（Runs）**：实时任务列表、执行时间线（工具调用 + 可选的 Pi 普通文本输出与实时流式发言）、可折叠任务提示词预览、本次增量变更文件、快速试跑（Quick Run）、一键续跑（Resume）、取消与结果发回聊天。
+   - **角色编辑器（Roles Studio）**：可视化新增、编辑、复制、重置、JSON 导入导出角色预设，支持拉取本机 `pi --list-models` 自动补全与只读角色 `允许外部 MCP` 护栏配置，保存后写入 `profiles.json` 对 MCP 与 CLI 实时生效。
+   - **设置页（Settings）**：默认英文，支持一键切换简体中文并跨会话持久保存；支持开关运行详情中的「显示任务提示词」与「显示 Pi 普通输出」、调整轮询间隔、查看运行环境与目录路径、清理历史，并内置一键发送给 Agent 的角色配置引导 Prompt。
 5. **保持 1x 额度倍率**：插件不包含 Antigravity 自定义 `agents/*.md`，仅包含 MCP、CLI、Rules、Skill 与 Sidecar。
 
 ---
