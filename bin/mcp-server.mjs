@@ -2,7 +2,7 @@
 import { callSidecarBridge, getSharedStateDir, readLiveBridgeInfo } from '../lib/bridge.mjs';
 import { PiRunManager, active, startAndWait, startBatchAsync } from '../lib/run-manager.mjs';
 import { listAvailableModels, formatModelListText } from '../lib/profiles.mjs';
-import { formatRunSummaryText, truncateText } from '../lib/format.mjs';
+import { formatRunStatusLine, formatRunSummaryText, truncateText } from '../lib/format.mjs';
 
 // Always use the shared plugin_state directory (same as Sidecar & CLI) unless explicitly overridden with --state-dir.
 const dir=getSharedStateDir(process.env,process.argv.find(a=>a.startsWith('--state-dir='))?.slice(12));
@@ -26,7 +26,7 @@ function result(text,structuredContent={},isError=false){
   while(size()>8300 && value.content[0].text.length>1) value.content[0].text=truncateText(value.content[0].text,Math.max(1,Math.floor(value.content[0].text.length*.8)));
   return value;
 }
-function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath};}
+function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,elapsedMs:r.durationMs ?? (r.startedAt && (r.status==='running'||r.status==='queued') ? Math.max(0,Date.now()-r.startedAt) : (r.elapsedMs ?? 0)),turnCount:r.turnCount || 0,toolCount:r.toolCount || 0,lastTool:r.lastTool || null,lastProgress:r.lastProgress || null,softTimeoutExceeded:Boolean(r.softTimeoutExceeded),label:r.label || null,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath};}
 function parseJsonField(obj, key, expected) {
   const val = obj?.[key];
   if (typeof val !== 'string') return;
@@ -85,11 +85,15 @@ async function call(name,rawArgs,signal){
     return result(formatRunSummaryText(data.run,{waitCmd:data.waitCommand}),{...compact(data.run),waitCommand:data.waitCommand});
   }
   if(name==='pi_batch_run'){
+    if(!Array.isArray(a.tasks) || a.tasks.length===0 || a.tasks.some(t=>!t || typeof t!=='object' || Array.isArray(t))){
+      const bad=Array.isArray(a.tasks)?a.tasks.map((t,i)=>!t||typeof t!=='object'||Array.isArray(t)?`tasks[${i}]=${JSON.stringify(t)}`:null).filter(Boolean).slice(0,5).join(', '):`tasks=${JSON.stringify(a.tasks)}`;
+      return result(`Invalid 'tasks' in pi_batch_run (${bad}): possible lazy call_mcp_tool nested-array serialization corruption. Pass 'tasks' as a JSON string (JSON.stringify([...])) or invoke parallel pi_run calls instead.`,{},true);
+    }
     const b=info?await remote('runs/batch',a):await startBatchAsync(local(),a);return result(b.waitCommand,{runIds:b.runIds,waitCommand:b.waitCommand});
   }
   if(name==='pi_status'){
     const ids=a.runIds || (a.runId?[a.runId]:[]), runs=ids.length?await Promise.all(ids.map(get)):info?(await state()).runs:local().listRuns({limit:Infinity}).filter((r,i)=>i<30 || active(r));
-    return result(runs.map(r=>`${r.runId} ${r.role} ${r.status}/${r.health}`).join('\n') || 'No runs.',{runs:runs.map(compact)});
+    return result(runs.map(formatRunStatusLine).join('\n') || 'No runs.',{runs:runs.map(compact)});
   }
   if(name==='pi_result'){
     const r=info?(await remote('runs/'+encodeURIComponent(a.runId))).detail:local().getRunDetail(a.runId);if(!r)throw Error('Unknown run');
@@ -143,7 +147,7 @@ async function dispatch(text,framed) {
   try {
     let value;
     switch(method) {
-      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.4'}}; break;
+      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.5'}}; break;
       case 'ping': value={}; break;
       case 'tools/list': value={tools}; break;
       case 'tools/call':

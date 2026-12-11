@@ -49,6 +49,22 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   await cli('wait',...strBatch.structuredContent.runIds);
   const strStatus=await call('pi_status',{runIds:JSON.stringify(strBatch.structuredContent.runIds)});
   assert(!strStatus.isError);assert.equal(strStatus.structuredContent.runs.length,1);
+  assert.match(strStatus.content[0].text,/\d+\.\ds,\s*\d+t\/\d+ tools/);
+  // Corrupted nested tasks array from lazy call_mcp_tool fails fast with actionable message
+  const badTasks=await call('pi_batch_run',{cwd:dir,tasks:[-1]});
+  assert(badTasks.isError);assert.match(badTasks.content[0].text,/nested-array serialization corruption/i);
+  // pi_status surfaces elapsed, turns/tools, lastTool, soft-timeout, and live lastProgress
+  const progId='status-diag-1';
+  mkdirSync(join(dir,'runs',progId),{recursive:true});
+  writeFileSync(join(dir,'runs',progId,'meta.json'),JSON.stringify({runId:progId,role:'explore_broad',status:'running',health:'healthy',startedAt:Date.now()-464000,lastActivityAt:Date.now()-20000,turnCount:22,toolCount:54,lastTool:'read',lastProgress:'8% — Sheet scan',softTimeoutExceeded:true,label:'scan-sheet',ownerPid:process.pid}));
+  const diagStatus=await call('pi_status',{runId:progId});
+  assert(!diagStatus.isError);
+  assert.match(diagStatus.content[0].text,/46\d\.\ds, 22t\/54 tools/);
+  assert.match(diagStatus.content[0].text,/last=read/);
+  assert.match(diagStatus.content[0].text,/soft-timeout/);
+  assert.match(diagStatus.content[0].text,/progress=8% — Sheet scan/);
+  assert.equal(diagStatus.structuredContent.runs[0].lastProgress,'8% — Sheet scan');
+  assert.equal(diagStatus.structuredContent.runs[0].softTimeoutExceeded,true);
   // allowMcp / allowedMcpServers work through lazy JSON-stringified MCP args and CLI flags
   const mcpRo=await call('pi_run',{role:'explore_fast',cwd:dir,prompt:'check mcp',allowMcp:'true',allowedMcpServers:JSON.stringify(['firebase']),mode:'sync',syncWaitSec:10});
   assert(!mcpRo.isError);
