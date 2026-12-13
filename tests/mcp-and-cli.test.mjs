@@ -70,6 +70,8 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   assert(!mcpRo.isError);
   const tlRes=await call('pi_result',{runId:mcpRo.structuredContent.runId,section:'timeline'});
   assert(!tlRes.isError);assert(!tlRes.content[0].text.includes('assistant'));
+  const missingRes=await call('pi_result',{runId:'missing-run-id-mcp'});
+  assert(missingRes.isError);assert.equal(missingRes.content[0].text,'Unknown run: missing-run-id-mcp');
   const cliMcp=JSON.parse((await cli('run','--role','explore_fast','--cwd',dir,'--prompt','cli mcp','--allowed-mcp-servers','firebase,asc','--mode','sync','--sync-wait-sec','10')).stdout);
   assert.equal(cliMcp.run.allowMcp,true);assert.deepEqual(cliMcp.run.allowedMcpServers,['firebase','asc']);
 });

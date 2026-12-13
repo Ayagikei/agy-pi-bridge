@@ -26,6 +26,50 @@ test('argv, prompt and authoritative assistant text survive a provider fallback'
   const [first,last]=readFileSync(join(dir,'args'),'utf8').trim().split('\n').map(JSON.parse);assert(first.includes('--session-id'));assert.equal(first.at(-2),'--');assert.match(first.at(-1),/^-inspect[\s\S]*README.md[\s\S]*dev-1/);assert(first.includes('--thinking'));assert(!last.includes('--thinking'));assert.match(last[last.indexOf('--append-system-prompt')+1],/Extra rules/);assert(!last[last.indexOf('--exclude-tools')+1].includes('bash'));
   assert.match(readFileSync(r.eventsPath,'utf8'),/bridge_fallback/);assert.equal(m.getRunDetail(r.runId).promptText,first.at(-1));
 });
+test('Codex Fast is opt-in and follows the provider on each launch',async t=>{
+  const {dir,m,start}=fixture(t,`const args=process.argv.slice(2);
+    require('fs').appendFileSync('args',JSON.stringify(args)+'\\n');
+    if(args.some(a=>a.includes('/missing'))){console.error('Model not found');process.exit(1)}
+    console.log('{"type":"agent_settled"}');`);
+  const id='explore_fast',model='openai/test-model';
+  await start({model}).completion;
+  assert.throws(()=>m.roleRegistry.upsert({id,codexFastMode:'invalid'}),/Invalid codexFastMode/);
+  m.roleRegistry.upsert({id,model,codexFastMode:'on',fallbackModel:'other/fallback-model'});
+  await start({}).completion;
+  await start({model:'openai-codex/missing'}).completion;
+  await start({model:' OpenAI/Mixed-Case '}).completion;
+  await start({model:'OPENAI-CODEX/Upper-Case'}).completion;
+  await start({model:'openai-extra/test-model'}).completion;
+  await start({model:''}).completion;
+  await start({model:'custom/openai/test-model'}).completion;
+  m.roleRegistry.upsert({id,model:'other/missing',codexFastMode:'on',fallbackModel:'openai/test-fallback'});
+  await start({}).completion;
+  m.roleRegistry.upsert({id,model,codexFastMode:'off',fallbackModel:'other/fallback-model'});
+  await start({}).completion;
+  await start({model:' OpenAI-Codex/Test-Model '}).completion;
+  await start({model:'other/fallback-model'}).completion;
+  m.roleRegistry.upsert({id,codexFastMode:'inherit'});
+  await start({}).completion;
+  const launches=readFileSync(join(dir,'args'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(launches.map(args=>{
+    const index=args.indexOf('--service-tier');
+    return index<0 ? null : args[index+1];
+  }),[
+    null,
+    'openai:priority',
+    'openai-codex:priority', null,
+    'openai:priority',
+    'openai-codex:priority',
+    null,
+    null,
+    null,
+    null, 'openai:priority',
+    'off',
+    'off',
+    null,
+    null,
+  ]);
+});
 test('timeout and abort only stop waiting; idle recovers on the next event',async t=>{
   const {m,start}=fixture(t,`console.log('{"type":"turn_start"}');setTimeout(()=>console.log('{"type":"agent_settled"}'),450);setTimeout(()=>{},550)`,{inspectTree:async()=>({alive:true,rootCpu:0,descendantCpu:0,totalCpu:0,childCount:0,activeChildren:[],childrenArgs:[],externalBuildDaemons:[]})});
   const states=[];m.on('change',r=>states.push(r.health));const {run,completion}=start({idleTimeoutSec:.12});
@@ -160,6 +204,32 @@ test('watchdog treats external build/daemon commands as busy_child instead of fa
   const { run: adbRun } = startAdb({ role: 'implement_logic', idleTimeoutSec: 0.08 });
   await until(() => mAdb.getRun(adbRun.runId).health === 'stalled');
   await mAdb.cancelRun(adbRun.runId);
+
+  // busy_child ignores a single transient 0-CPU/0-child blip and only transitions to stalled on the 2nd consecutive idle poll (poll #5)
+  const busySnap = { alive: true, rootCpu: 0.5, descendantCpu: 180, totalCpu: 180.5, childCount: 4, activeChildren: [{ pid: 1, cpu: 180, command: 'swift-frontend' }], childrenArgs: ['xcodebuild -scheme App'], externalBuildDaemons: [] };
+  const emptySnap = { alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 0, activeChildren: [], childrenArgs: [], externalBuildDaemons: [] };
+  const samples = [busySnap, emptySnap, busySnap, emptySnap, emptySnap];
+  let idx = 0;
+  let debRunId = null;
+  let stalledAtPoll = null;
+  const healthHistory = [];
+  const { m: mDebounce, start: startDebounce } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'d1',toolName:'bash',args:{command:'scripts/build-ios.sh'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: async () => {
+      if (!debRunId || (mDebounce.getRun(debRunId)?.toolCount || 0) < 1) return busySnap;
+      return samples[Math.min(idx++, samples.length - 1)];
+    } });
+  mDebounce.on('change', r => {
+    if (healthHistory.at(-1) !== r.health) healthHistory.push(r.health);
+    if (r.health === 'stalled' && stalledAtPoll === null) stalledAtPoll = idx;
+  });
+  const { run: debRun } = startDebounce({ role: 'implement_logic', idleTimeoutSec: 0.06 });
+  debRunId = debRun.runId;
+  await until(() => idx >= 3 && mDebounce.getRun(debRun.runId).health === 'busy_child');
+  assert(!healthHistory.includes('stalled'), `Expected single blip not to trigger stalled, saw: ${healthHistory.join(' -> ')}`);
+  await until(() => mDebounce.getRun(debRun.runId).health === 'stalled');
+  assert.equal(stalledAtPoll, 5, `Expected stalled strictly on 5th poll (2nd consecutive empty after reset), saw poll #${stalledAtPoll}`);
+  await mDebounce.cancelRun(debRun.runId);
 });
 test('review_routine defaults to persistent sessions for resumeRunId while keeping read-only --no-mcp', async t => {
   const { dir, m } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);

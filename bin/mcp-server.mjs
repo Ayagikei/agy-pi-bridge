@@ -96,7 +96,7 @@ async function call(name,rawArgs,signal){
     return result(runs.map(formatRunStatusLine).join('\n') || 'No runs.',{runs:runs.map(compact)});
   }
   if(name==='pi_result'){
-    const r=info?(await remote('runs/'+encodeURIComponent(a.runId))).detail:local().getRunDetail(a.runId);if(!r)throw Error('Unknown run');
+    const r=info?(await remote('runs/'+encodeURIComponent(a.runId))).detail:local().getRunDetail(a.runId);if(!r)throw Error(`Unknown run: ${a.runId}`);
     const maxChars=Math.min(7500,a.maxChars ?? 6000), section=a.section || 'summary';
     const toolEvents=(r.timeline || []).filter(t=>t.type!=='assistant_message');
     const timeline=toolEvents.slice(-15).map(t=>`${t.toolName || t.type}${t.durationMs!=null?` (${t.durationMs}ms)`:''}${t.isError?' [error]':''}`).join('\n');
@@ -147,7 +147,7 @@ async function dispatch(text,framed) {
   try {
     let value;
     switch(method) {
-      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.5'}}; break;
+      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.6'}}; break;
       case 'ping': value={}; break;
       case 'tools/list': value={tools}; break;
       case 'tools/call':

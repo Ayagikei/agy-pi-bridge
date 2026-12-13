@@ -49,6 +49,7 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     const html = await htmlRes.text();
     assert.match(html, /Pi Bridge/);
     assert.match(html, /Roles Studio/);
+    assert.match(html, /id="rfCodexFastMode"/);
     const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
     assert.ok(scriptMatch, 'Expected inline UI script');
     assert.doesNotThrow(() => new Function(scriptMatch[1]));
@@ -66,6 +67,7 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     assert.equal(st.piAvailable, true);
     assert.equal(st.piVersion, '1.7.0-mock');
     assert.equal(st.roles.length, 10);
+    assert.ok(st.roles.every(role => role.codexFastMode === 'inherit'));
     assert.equal(st.settings.language, 'en');
     assert.equal(st.settings.showPrompt, true);
     assert.equal(st.settings.showAssistantOutput, true);
@@ -109,6 +111,7 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
           category: 'custom',
           model: 'openai/gpt-5',
           thinking: 'high',
+          codexFastMode: 'on',
           readOnly: true,
           allowMcp: true,
           allowedMcpServers: ['firebase'],
@@ -118,6 +121,7 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     })).json();
     assert.equal(up.role.id, 'security_audit');
     assert.equal(up.role.builtin, false);
+    assert.equal(up.role.codexFastMode, 'on');
     assert.equal(up.role.allowMcp, true);
     assert.deepEqual(up.role.allowedMcpServers, ['firebase']);
     assert.equal(up.roles.length, 11);
@@ -168,6 +172,10 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     assert.match(detail.detail.timeline[1].detail, /APPROVE/);
     assert.match(detail.detail.promptText, /Check diff/);
     assert.match(detail.detail.resultText, /APPROVE/);
+
+    const missingRunRes = await fetch(`${base}/api/runs/missing-run-id-xyz`, { headers });
+    assert.equal(missingRunRes.status, 404);
+    assert.equal((await missingRunRes.json()).error, 'Unknown run: missing-run-id-xyz');
 
     const cleared = await (await fetch(`${base}/api/runs/clear-history`, { method: 'POST', headers, body: '{}' })).json();
     assert.equal(cleared.removed, 1);

@@ -93,7 +93,7 @@ export async function createBridgeSidecarServer({ port=0, token=process.env.ANTI
         }
         if (path==='/api/state') { const all=runManager.listRuns({limit:Infinity}); return json(200,{version,stateDir,profilesPath:roles.path,piBin,port,piVersion:await piVersion,piAvailable:!!await piVersion,settings:readSettings(),roles:roles.list(),runs:all.filter((r,i)=>i<30 || active(r)),activeCount:all.filter(active).length}); }
         if (path==='/api/models') return json(200,await listAvailableModels({piBin,force:['1','true'].includes(url.searchParams.get('force')),provider:url.searchParams.get('provider') || '',query:url.searchParams.get('query') || ''}));
-        if (path.startsWith('/api/runs/')) { const id=path.slice(10), run=runManager.getRun(id); return run?json(200,{run,detail:runManager.getRunDetail(id)}):json(404,{error:'Unknown run'}); }
+        if (path.startsWith('/api/runs/')) { const id=path.slice(10), run=runManager.getRun(id); return run?json(200,{run,detail:runManager.getRunDetail(id)}):json(404,{error:`Unknown run: ${id}`}); }
       }
       if (req.method!=='POST') return json(404,{error:'Not found'});
       const chunks=[]; for await(const chunk of req) chunks.push(chunk);

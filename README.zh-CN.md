@@ -125,6 +125,8 @@ git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins
 - 可视化调整主模型、Thinking 强度、Fallback 回退模型、会话模式、只读/子代理/设备锁开关、排除工具标签、三层超时和追加系统提示词；
 - 点 **保存** 即时生效，无需重启；也可点 **JSON** 随时备份、导入或分享配置。
 
+**Codex 快速模式**按角色设置，字段为 `codexFastMode`。默认值 `"inherit"` 沿用 Pi 设置。安装 [@nijaru/pi-fast-mode](https://www.npmjs.com/package/@nijaru/pi-fast-mode) 扩展后，`"on"` 请求 `--service-tier openai:priority` 或 `--service-tier openai-codex:priority`，`"off"` 传入 `--service-tier off`。每次启动（含回退）都按显式模型前缀判断（忽略大小写），其他提供商或未指定提供商时不传参数。会话内的设置优先。未安装该扩展时，传入 `--service-tier` 会被 Pi 拒绝并退出。支持快速模式的订阅模型开启后可能消耗更多额度。
+
 ### 方式三：直接编辑 `profiles.json`
 
 本地覆写保存在 `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profiles.json`（JSON 数组，只写需要覆盖的字段即可自动与内置默认合并）：

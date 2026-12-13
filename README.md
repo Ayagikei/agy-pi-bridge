@@ -122,6 +122,8 @@ Open **Pi Bridge** (`sidecar://agy-pi-bridge/bridge/`) → **Roles**:
 - Configure primary model, thinking level, fallback model, session mode, read-only/subagent/device-lock toggles, excluded tools, watchdog timeouts, and appended system prompt.
 - Click **Save** — changes apply live with zero restart. Use **JSON** to export/import or share profiles.
 
+**Codex Fast mode** is configured per role with `codexFastMode`. The default `"inherit"` leaves Pi settings unchanged. With [@nijaru/pi-fast-mode](https://www.npmjs.com/package/@nijaru/pi-fast-mode) installed, `"on"` requests `--service-tier openai:priority` or `--service-tier openai-codex:priority` and `"off"` passes `--service-tier off`. Each launch, including fallback, checks the explicit model prefix (case-insensitive). Other providers and models without a provider prefix receive no flag. Session overrides take precedence. Pi rejects `--service-tier` if the extension is not installed. Fast may consume more quota on supported subscription models.
+
 ### Way 3: Edit `profiles.json` Directly
 
 Overrides are stored in `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profiles.json` (array of partial or full role objects merged onto built-in defaults):
