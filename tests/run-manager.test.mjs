@@ -284,6 +284,165 @@ test('hard timeout synthesizes structured recovery summary even when interim tex
   assert.match(md, /captured_step1\.png/);
   assert(!md.includes('No project session found'));
 });
+test('hard timeout preserves full >10KB report on disk and grants bounded exit/stream finish grace without extending tool calls', async t => {
+  // 1. Completed message_end(stop) + agent_settled just before hardTimeoutSec finishes cleanly during exit grace
+  const longReport = 'Verdict: NEEDS_FIX\n# P1-01 Head Marker\n' + 'B'.repeat(11000) + '\n# P2-99 Tail Marker';
+  const { m: mSettled } = fixture(t, `const report = ${JSON.stringify(longReport)};
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    for (let i = 0; i < report.length; i += 2000) {
+      console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:report.slice(i,i+2000)}}));
+    }
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:report}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    setTimeout(() => process.exit(0), 750);`, { settledExitGraceSec: 2 });
+  const rSettled = await mSettled.startRun({ role: 'review_routine', cwd: mSettled.stateDir, prompt: 'review big diff', hardTimeoutSec: 0.55 }).completion;
+  assert.equal(rSettled.status, 'completed');
+  assert(rSettled.durationMs >= 550, `Expected run to survive past hardTimeoutSec during exit grace, elapsed=${rSettled.durationMs}ms`);
+  assert.equal(readFileSync(rSettled.resultPath, 'utf8'), longReport);
+
+  // 2. Active text-only streaming at hardTimeoutSec gets bounded finish grace and completes cleanly
+  const { m: mStream } = fixture(t, `const report = ${JSON.stringify(longReport)};
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    let pos = 0;
+    const emit = () => {
+      const chunk = report.slice(pos, pos + 1500);
+      pos += 1500;
+      if (chunk) console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:chunk}}));
+      if (pos >= report.length) {
+        clearInterval(iv);
+        console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:report}]}}));
+        console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+        setTimeout(() => process.exit(0), 60);
+      }
+    };
+    emit();
+    const iv = setInterval(emit, 95);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 3, streamFinishGraceRatio: 10, streamDeltaStaleSec: 1.5, settledExitGraceSec: 1.5 });
+  const rStream = await mStream.startRun({ role: 'review_deep', cwd: mStream.stateDir, prompt: 'stream finish', hardTimeoutSec: 0.55 }).completion;
+  assert.equal(rStream.status, 'completed');
+  assert(rStream.durationMs >= 550, `Expected run to finish past hardTimeoutSec via stream grace, elapsed=${rStream.durationMs}ms`);
+  assert.equal(readFileSync(rStream.resultPath, 'utf8'), longReport);
+
+  // 3. Streaming >10KB interrupted at hardTimeoutSec (grace=0) preserves full head-to-tail text in result.md while excerpt stays capped
+  const { m: mPartial } = fixture(t, `const report = ${JSON.stringify(longReport)};
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    for (let i = 0; i < report.length; i += 2500) {
+      console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:report.slice(i,i+2500)}}));
+    }
+    setInterval(() => {}, 1000);`, { minHardTimeoutForStreamGraceSec: 30, settledExitGraceSec: 0.1 });
+  const rPartial = await mPartial.startRun({ role: 'review_routine', cwd: mPartial.stateDir, prompt: 'cut mid-stream', hardTimeoutSec: 0.55 }).completion;
+  assert.equal(rPartial.status, 'failed');
+  assert.equal(rPartial.error, 'Hard timeout exceeded');
+  const partialMd = readFileSync(rPartial.resultPath, 'utf8');
+  assert(partialMd.includes('# P1-01 Head Marker'), 'Expected result.md to retain report head');
+  assert(partialMd.includes('# P2-99 Tail Marker'), 'Expected result.md to retain report tail');
+  assert(partialMd.length > 11000, 'Expected full report persisted in result.md');
+  assert(rPartial.excerpt.length <= 2500, 'Expected excerpt to stay bounded at 2500 chars');
+
+  // 4. toolcall_delta does NOT receive text-finish grace and terminates promptly at hardTimeoutSec
+  const t0 = Date.now();
+  const { m: mTool } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    setInterval(() => {
+      console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'toolcall_delta',contentIndex:0,delta:'{"cmd":"echo hi"}'}}));
+    }, 50);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 5, streamFinishGraceRatio: 10, streamDeltaStaleSec: 2 });
+  const rTool = await mTool.startRun({ role: 'implement_hard', cwd: mTool.stateDir, prompt: 'tool loop', hardTimeoutSec: 0.45 }).completion;
+  assert.equal(rTool.status, 'failed');
+  assert.equal(rTool.error, 'Hard timeout exceeded');
+  assert(Date.now() - t0 < 2000, 'Expected toolcall_delta not to trigger stream finish grace');
+
+  // 5. message_end(stop) alone (without agent_settled) still gets bounded exit grace
+  const { m: mStopOnly } = fixture(t, `const report = ${JSON.stringify(longReport)};
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:report}]}}));
+    setTimeout(() => process.exit(0), 650);`, { settledExitGraceSec: 2 });
+  const rStopOnly = await mStopOnly.startRun({ role: 'review_routine', cwd: mStopOnly.stateDir, prompt: 'stop only exit', hardTimeoutSec: 0.5 }).completion;
+  assert.equal(rStopOnly.status, 'completed');
+  assert(rStopOnly.durationMs >= 500, `Expected message_end(stop) exit grace, elapsed=${rStopOnly.durationMs}ms`);
+  assert.equal(readFileSync(rStopOnly.resultPath, 'utf8'), longReport);
+
+  // 6. Settled process that hangs past settledExitGraceSec first receives grace then is killed while preserving full finalText
+  const { m: mHungSettled } = fixture(t, `const report = ${JSON.stringify(longReport)};
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    for (let i = 0; i < report.length; i += 2500) {
+      console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:report.slice(i,i+2500)}}));
+    }
+    setTimeout(() => {
+      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:report}]}}));
+      console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    }, 240);
+    setInterval(() => {}, 1000);`, { settledExitGraceSec: 0.45 });
+  const rHung = await mHungSettled.startRun({ role: 'review_routine', cwd: mHungSettled.stateDir, prompt: 'hung after settle', hardTimeoutSec: 0.55 }).completion;
+  assert.equal(rHung.status, 'failed');
+  assert(rHung.durationMs >= 750, `Expected grace before forced kill, elapsed=${rHung.durationMs}ms`);
+  const hungMd = readFileSync(rHung.resultPath, 'utf8');
+  assert(hungMd.includes('# P1-01 Head Marker'), 'Expected full finalText head preserved on forced kill');
+  assert(hungMd.includes('# P2-99 Tail Marker'), 'Expected full finalText tail preserved on forced kill');
+});
+test('hard timeout grace blocks post-deadline fallback, enforces cap, and terminates immediately on new turn or tool call', async t => {
+  const longReport = 'Verdict: NEEDS_FIX\n# P1-01 Preserved Head\n' + 'C'.repeat(9500) + '\n# P2-99 Preserved Tail';
+
+  // 1. Provider 503 during stream grace must NOT relaunch fallbackModel or wipe preserved report
+  const { dir: fbDir, m: mFb } = fixture(t, `const fs = require('fs');
+    const report = ${JSON.stringify(longReport)};
+    fs.appendFileSync('launches.log', 'launch\\n');
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    let sent = 0;
+    const iv = setInterval(() => {
+      const chunk = report.slice(sent, sent + 3200);
+      sent += 3200;
+      if (chunk) console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:chunk}}));
+      if (sent >= report.length) {
+        clearInterval(iv);
+        setTimeout(() => { console.error('503 service overloaded'); process.exit(1); }, 350);
+      }
+    }, 80);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 3, streamFinishGraceRatio: 10, streamDeltaStaleSec: 2 });
+  mFb.roleRegistry.upsert({ id: 'review_routine', model: 'openai/primary', fallbackModel: 'other/fallback' });
+  const rFb = await mFb.startRun({ role: 'review_routine', cwd: fbDir, prompt: 'review with fallback', hardTimeoutSec: 0.45 }).completion;
+  assert.equal(rFb.status, 'failed');
+  assert.equal(rFb.fallbackUsed, undefined);
+  assert.equal(readFileSync(join(fbDir, 'launches.log'), 'utf8').trim().split('\n').length, 1, 'Must not relaunch fallback after hardTimeoutSec');
+  const fbMd = readFileSync(rFb.resultPath, 'utf8');
+  assert(fbMd.includes('# P1-01 Preserved Head'));
+  assert(fbMd.includes('# P2-99 Preserved Tail'));
+
+  // 2. Continuous fresh streaming past streamFinishGraceSec absolute cap must terminate and preserve output
+  const { m: mCap } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    let n = 0;
+    setInterval(() => {
+      console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'chunk-' + (++n) + '\\n'}}));
+    }, 50);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 0.35, streamFinishGraceRatio: 10, streamDeltaStaleSec: 1 });
+  const rCap = await mCap.startRun({ role: 'review_routine', cwd: mCap.stateDir, prompt: 'infinite stream', hardTimeoutSec: 0.4 }).completion;
+  assert.equal(rCap.status, 'failed');
+  assert.equal(rCap.error, 'Hard timeout exceeded');
+  assert(rCap.durationMs >= 700, `Expected run to consume stream grace cap before stopping, elapsed=${rCap.durationMs}ms`);
+  assert(readFileSync(rCap.resultPath, 'utf8').includes('chunk-1'));
+
+  // 3. Starting a tool call or new turn after entering grace terminates immediately
+  const { m: mEscape } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+    let n = 0;
+    const iv = setInterval(() => {
+      n++;
+      if (n <= 7) {
+        console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'part-' + n + '\\n'}}));
+      } else {
+        clearInterval(iv);
+        console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'late1',toolName:'read',args:{path:'README.md'}}));
+      }
+    }, 70);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 5, streamFinishGraceRatio: 10, streamDeltaStaleSec: 2 });
+  const rEscape = await mEscape.startRun({ role: 'review_routine', cwd: mEscape.stateDir, prompt: 'late tool escape', hardTimeoutSec: 0.35, softTimeoutSec: 999 }).completion;
+  assert.equal(rEscape.status, 'failed');
+  assert.equal(rEscape.error, 'Hard timeout exceeded');
+  assert.equal(rEscape.softTimeoutExceeded, undefined, 'Stream grace must not fabricate softTimeoutExceeded when softTimeoutSec was not reached');
+  assert(rEscape.durationMs < 2000, `Expected immediate termination on late tool call, elapsed=${rEscape.durationMs}ms`);
+});
 test('completed run with empty final text does not fabricate an interrupted report or republish prior interim verdicts', async t => {
   const { dir, m } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));
     console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: APPROVE (interim)'}]}}));

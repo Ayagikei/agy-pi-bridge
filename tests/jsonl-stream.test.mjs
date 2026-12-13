@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsonlLineSplitter, PiEventTracker } from '../lib/jsonl-stream.mjs';
-import { extractHighlights, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
+import { buildInterruptedResult, extractHighlights, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
 
 test('JSONL splits only LF, even across single-byte UTF-8 chunks',()=>{
   const values=[], parser=new JsonlLineSplitter(l=>values.push(JSON.parse(l)));
@@ -46,6 +46,55 @@ test('tracker reconciles blocks with final message, tracks tools and bounds time
   assert.equal(t.isStreaming,false);
   const longEv = t.timeline.at(-1);
   assert.equal(longEv.type,'assistant_message');assert.equal(longEv.truncated,true);assert(longEv.detail.endsWith('…'));assert(longEv.detail.length<=1200);
+  assert.equal(t.partialText,'');assert.equal(t.fullPartialText,'');
+
+  // Streaming >8KB keeps full head-to-tail text in fullPartialText while partialText stays 8KB tail preview
+  t.consume({type:'turn_start'});
+  t.consume({type:'message_start',message:{role:'assistant'}});
+  const head='HEAD-VERDICT-P1-01\n', mid='M'.repeat(10000), tail='\nTAIL-P2-06';
+  t.consume({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:head}});
+  t.consume({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:mid}});
+  t.consume({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:tail}});
+  assert.equal(t.partialText.length,8192);
+  assert(!t.partialText.includes('HEAD-VERDICT-P1-01'));
+  assert.equal(t.fullPartialText,head+mid+tail);
+  assert.ok(t.lastTextDeltaAt > 0);
+  assert.equal(t.hasToolCallInTurn,false);
+  // toolcall_delta marks turn as tool-calling and clears text delta freshness
+  t.consume({type:'message_update',assistantMessageEvent:{type:'toolcall_delta',contentIndex:1,delta:'{"cmd":"ls"}'}});
+  assert.equal(t.hasToolCallInTurn,true);
+  assert.equal(t.lastTextDeltaAt,0);
+  // buildInterruptedResult preserves full lastAssistantText in result.md without 2KB truncation
+  const interruptedMd = buildInterruptedResult({ run:{runId:'r-long',status:'failed',durationMs:900400,turnCount:5,toolCount:10}, reason:'Hard timeout exceeded', lastAssistantText:head+mid+tail });
+  assert(interruptedMd.includes('HEAD-VERDICT-P1-01'));
+  assert(interruptedMd.includes('TAIL-P2-06'));
+  assert(interruptedMd.length > 10000);
+
+  // >16 text blocks keep head blocks under shared 512Ki budget; empty/duplicate/missing-content text_end never fabricates freshness or wipes text
+  t.consume({type:'turn_start'});
+  t.consume({type:'message_start',message:{role:'assistant'}});
+  for (let i = 0; i < 18; i++) {
+    t.consume({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:i,delta:`BLK-${i}-`+'z'.repeat(100)}});
+  }
+  assert(t.fullPartialText.includes('BLK-0-'), 'Expected head block preserved past 16 blocks');
+  assert(t.fullPartialText.includes('BLK-17-'));
+  const prevDeltaAt = t.lastTextDeltaAt;
+  t.lastTextDeltaAt = 12345;
+  t.consume({type:'message_update',assistantMessageEvent:{type:'text_end',contentIndex:0,content:`BLK-0-`+'z'.repeat(100)}});
+  assert.equal(t.lastTextDeltaAt, 12345, 'Duplicate text_end must not refresh delta freshness');
+  t.consume({type:'message_update',assistantMessageEvent:{type:'text_end',contentIndex:0}});
+  assert(t.fullPartialText.includes('BLK-0-'), 'Missing content in text_end must not wipe existing text');
+  assert.equal(t.lastTextDeltaAt, 12345);
+  assert.ok(prevDeltaAt > 0);
+  // agent_end does not set settledAt; only true non-aborted agent_settled sets settledAt
+  t.consume({type:'agent_end',willRetry:false});
+  assert.equal(t.settled, true);
+  assert.equal(t.settledAt, 0);
+  t.consume({type:'agent_settled',aborted:false});
+  assert.ok(t.settledAt > 0);
+  // Non-assistant message_start does not wipe streaming state
+  t.consume({type:'message_start',message:{role:'user'}});
+  assert.equal(t.isStreaming, false);
 });
 test('summaries preserve evidence paths within UTF-8 byte budget and deduplicate identical error text',()=>{
   const h=extractHighlights('Verdict: pass\nP1: example\n`/tmp/my screen.png`');assert.equal(h.findingCount,1);assert.deepEqual(h.screenshotPaths,['/tmp/my screen.png']);

@@ -72,6 +72,14 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   assert(!tlRes.isError);assert(!tlRes.content[0].text.includes('assistant'));
   const missingRes=await call('pi_result',{runId:'missing-run-id-mcp'});
   assert(missingRes.isError);assert.equal(missingRes.content[0].text,'Unknown run: missing-run-id-mcp');
+  // Large (>10KB) interrupted result.md stays strictly bounded in MCP pi_result full_excerpt while preserving report head
+  const bigId='interrupted-big-1';
+  mkdirSync(join(dir,'runs',bigId),{recursive:true});
+  const bigMd='# Run interrupted (failed): Hard timeout exceeded\n\n## Last Assistant Output\nVerdict: NEEDS_FIX\n# P1-01 Big Head\n' + 'X'.repeat(14000) + '\n# P2-99 Tail';
+  writeFileSync(join(dir,'runs',bigId,'result.md'),bigMd);
+  writeFileSync(join(dir,'runs',bigId,'meta.json'),JSON.stringify({runId:bigId,role:'review_routine',status:'failed',health:'ended',startedAt:Date.now()-900000,endedAt:Date.now(),durationMs:900000,turnCount:20,toolCount:100,resultPath:join(dir,'runs',bigId,'result.md'),eventsPath:join(dir,'runs',bigId,'events.jsonl'),error:'Hard timeout exceeded',excerpt:bigMd.slice(0,2500)}));
+  const bigRes=await call('pi_result',{runId:bigId,section:'full_excerpt',maxChars:100000});
+  assert(!bigRes.isError);assert(Buffer.byteLength(JSON.stringify(bigRes))<8500);assert.match(bigRes.content[0].text,/# P1-01 Big Head/);
   const cliMcp=JSON.parse((await cli('run','--role','explore_fast','--cwd',dir,'--prompt','cli mcp','--allowed-mcp-servers','firebase,asc','--mode','sync','--sync-wait-sec','10')).stdout);
   assert.equal(cliMcp.run.allowMcp,true);assert.deepEqual(cliMcp.run.allowedMcpServers,['firebase','asc']);
 });
