@@ -123,6 +123,19 @@ test('stalled and failed summaries include self-contained recent tools and proce
   });
   assert.match(failed, /Recent tools: edit \(8ms\)/);
   assert.match(failed, /Stderr tail: ECONNRESET upstream timeout/);
+
+  const settling=formatRunSummaryText({
+    runId:'r-settle', role:'review_routine', status:'running', health:'healthy', settled:true,
+    startedAt:Date.now()-120000, resultPath:'/a/r.md', eventsPath:'/a/e.jsonl',
+    summary:'## 第二轮增量复审结论：Approve\nAll good.',
+  });
+  assert.match(settling, /Settling: run finished; waiting for Pi process cleanup/);
+  assert.match(settling, /Approve/);
+  const prunedSummary = formatRunSummaryText({
+    runId:'r-pruned', role:'review_routine', status:'completed', health:'ended',
+    startedAt:Date.now()-5000, durationMs:5000, resultPath:'/a/r.md', eventsPath:null, eventsPruned:true, excerpt:'OK',
+  });
+  assert(!prunedSummary.includes('Events:'), 'Pruned eventsPath must not render Events: null');
 });
 test('extractHighlights filters extension literals, URLs, empty/missing files, and strips benign session warnings', t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-fmt-'));
@@ -140,6 +153,10 @@ test('extractHighlights filters extension literals, URLs, empty/missing files, a
   ].join('\n');
   const unverified = extractHighlights(report);
   assert.match(unverified.verdict, /结论：NEEDS_FIX/);
+  assert.match(extractHighlights('## 第二轮增量复审结论：Approve\nOK').verdict, /第二轮增量复审结论：Approve/);
+  assert.match(extractHighlights('上一轮结论：APPROVE\n\n本轮发现新回归。\n\n## 最终结论：REVISE').verdict, /最终结论：REVISE/);
+  assert.equal(extractHighlights('上一轮结论：APPROVE\n本轮仍在检查中。').verdict, '');
+  assert.match(extractHighlights('Previous verdict: APPROVE\nVerdict: REVISE').verdict, /^Verdict: REVISE$/);
   assert(!unverified.screenshotPaths.includes('.subject.webp'));
   assert(!unverified.screenshotPaths.includes('.subject.png'));
   assert(!unverified.screenshotPaths.some(p => p.startsWith('https://')));

@@ -91,7 +91,7 @@ export async function createBridgeSidecarServer({ port=0, token=process.env.ANTI
         if (path==='/api/events') {
           res.writeHead(200,{'Content-Type':'text/event-stream','Cache-Control':'no-cache'}); res.write(': connected\n\n'); clients.add(res); res.once('close',()=>clients.delete(res)); return;
         }
-        if (path==='/api/state') { const all=runManager.listRuns({limit:Infinity}); return json(200,{version,stateDir,profilesPath:roles.path,piBin,port,piVersion:await piVersion,piAvailable:!!await piVersion,settings:readSettings(),roles:roles.list(),runs:all.filter((r,i)=>i<30 || active(r)),activeCount:all.filter(active).length}); }
+        if (path==='/api/state') { const all=runManager.listRuns({limit:Infinity}); let storage=null; try { storage=runManager.getStorageStats(all); } catch {} return json(200,{version,stateDir,profilesPath:roles.path,piBin,port,piVersion:await piVersion,piAvailable:!!await piVersion,settings:readSettings(),storage,roles:roles.list(),runs:all.filter((r,i)=>i<30 || active(r)),activeCount:all.filter(active).length}); }
         if (path==='/api/models') return json(200,await listAvailableModels({piBin,force:['1','true'].includes(url.searchParams.get('force')),provider:url.searchParams.get('provider') || '',query:url.searchParams.get('query') || ''}));
         if (path.startsWith('/api/runs/')) { const id=path.slice(10), run=runManager.getRun(id); return run?json(200,{run,detail:runManager.getRunDetail(id)}):json(404,{error:`Unknown run: ${id}`}); }
       }
@@ -103,6 +103,7 @@ export async function createBridgeSidecarServer({ port=0, token=process.env.ANTI
         case '/api/runs/batch': return json(200,await startBatchAsync(runManager,b));
         case '/api/runs/cancel': return json(200,{run:await runManager.cancelRun(b.runId,b.reason)});
         case '/api/runs/clear-history': return json(200,{removed:runManager.clearHistory()});
+        case '/api/runs/prune-events': return json(200,runManager.pruneHistory({maxHistoryRuns:Infinity,maxEventsBytes:0,preserveRecentEventsMs:0,pruneAllEvents:true}));
         case '/api/roles/upsert': {const role=roles.upsert(b.profile);change({type:'roles'});return json(200,{role,roles:roles.list()});}
         case '/api/roles/delete': roles.delete(b.id); change({type:'roles'}); return json(200,{deleted:b.id,roles:roles.list()});
         case '/api/roles/reset': roles.reset(b.id,b); change({type:'roles'}); return json(200,{roles:roles.list()});

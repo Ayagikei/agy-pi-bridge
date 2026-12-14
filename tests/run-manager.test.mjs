@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { PiRunManager, startBatch } from '../lib/run-manager.mjs';
+import { PiRunManager, startAndWait, startBatch } from '../lib/run-manager.mjs';
 import { pidAlive } from '../lib/bridge.mjs';
 
 function fixture(t,body,opts={}){
@@ -171,12 +171,41 @@ test('dead owner reconciliation kills orphaned child pid and clears stale device
   const lockPath=join(dir,'device-'+createHash('sha256').update('emu-dead').digest('hex'));
   writeFileSync(lockPath,JSON.stringify({pid:2147483647,runId:'orphan-run'}));
   mkdirSync(join(dir,'runs','orphan-run'),{recursive:true});
-  writeFileSync(join(dir,'runs','orphan-run','meta.json'),JSON.stringify({runId:'orphan-run',status:'running',ownerPid:2147483647,pid:process.pid,deviceSerial:'emu-dead',startedAt:Date.now()}));
+  writeFileSync(join(dir,'runs','orphan-run','meta.json'),JSON.stringify({runId:'orphan-run',status:'running',ownerPid:2147483647,pid:process.pid,deviceSerial:'emu-dead',sessionId:'sess-orphan',lastProgress:'60% — Mobile QA',partialText:'Checked step 3',startedAt:Date.now()-5000}));
   const m2=new PiRunManager({stateDir:dir,killTree:async(pid)=>{killed.push(pid);}});
   t.after(()=>m2.shutdown());
-  assert.equal(m2.getRun('orphan-run').status,'failed');
+  const dead=m2.getRun('orphan-run');
+  assert.equal(dead.status,'failed');
   assert.deepEqual(killed,[process.pid]);
   assert.throws(()=>readFileSync(lockPath),{code:'ENOENT'});
+  const deadMd=readFileSync(join(dir,'runs','orphan-run','result.md'),'utf8');
+  assert.match(deadMd,/# Run interrupted \(failed\): Previous bridge process exited/);
+  assert.match(deadMd,/resumeRunId="orphan-run"/);
+  assert.match(deadMd,/60% — Mobile QA/);
+  assert.match(deadMd,/Checked step 3/);
+  assert.match(dead.excerpt,/Previous bridge process exited/);
+
+  // Existing non-empty result.md must never be overwritten, and malformed timeline/partialText must not crash startup
+  mkdirSync(join(dir,'runs','orphan-keep'),{recursive:true});
+  writeFileSync(join(dir,'runs','orphan-keep','result.md'),'REAL AUTHORITATIVE REPORT');
+  writeFileSync(join(dir,'runs','orphan-keep','meta.json'),JSON.stringify({runId:'orphan-keep',status:'running',ownerPid:2147483647,partialText:123,timeline:[null,'bad'],startedAt:Date.now()-1000}));
+  mkdirSync(join(dir,'runs','orphan-corrupt'),{recursive:true});
+  writeFileSync(join(dir,'runs','orphan-corrupt','meta.json'),'{broken json');
+  // Unreadable existing result.md (e.g. write-only permission or transient read error) must NOT be truncated/overwritten
+  const { chmodSync } = await import('node:fs');
+  mkdirSync(join(dir,'runs','orphan-unreadable'),{recursive:true});
+  const unreadablePath=join(dir,'runs','orphan-unreadable','result.md');
+  writeFileSync(unreadablePath,'DO NOT OVERWRITE ME');
+  chmodSync(unreadablePath,0o200);
+  writeFileSync(join(dir,'runs','orphan-unreadable','meta.json'),JSON.stringify({runId:'orphan-unreadable',status:'running',ownerPid:2147483647,startedAt:Date.now()-1000}));
+  const m3=new PiRunManager({stateDir:dir,killTree:async()=>{}});
+  t.after(()=>{try{chmodSync(unreadablePath,0o644);}catch{} return m3.shutdown();});
+  assert.equal(readFileSync(join(dir,'runs','orphan-keep','result.md'),'utf8'),'REAL AUTHORITATIVE REPORT');
+  assert.deepEqual(m3.getRun('orphan-keep').timeline,[]);
+  assert.equal(m3.getRun('orphan-corrupt'),null);
+  assert.equal(m3.getRun('orphan-unreadable').status,'failed');
+  chmodSync(unreadablePath,0o644);
+  assert.equal(readFileSync(unreadablePath,'utf8'),'DO NOT OVERWRITE ME');
 });
 test('watchdog treats external build/daemon commands as busy_child instead of false stalled',async t=>{
   const gradleTree = async () => ({
@@ -295,10 +324,10 @@ test('hard timeout preserves full >10KB report on disk and grants bounded exit/s
     }
     console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:report}]}}));
     console.log(JSON.stringify({type:'agent_settled',aborted:false}));
-    setTimeout(() => process.exit(0), 750);`, { settledExitGraceSec: 2 });
-  const rSettled = await mSettled.startRun({ role: 'review_routine', cwd: mSettled.stateDir, prompt: 'review big diff', hardTimeoutSec: 0.55 }).completion;
+    setTimeout(() => process.exit(0), 1050);`, { settledExitGraceSec: 2.5 });
+  const rSettled = await mSettled.startRun({ role: 'review_routine', cwd: mSettled.stateDir, prompt: 'review big diff', hardTimeoutSec: 0.8 }).completion;
   assert.equal(rSettled.status, 'completed');
-  assert(rSettled.durationMs >= 550, `Expected run to survive past hardTimeoutSec during exit grace, elapsed=${rSettled.durationMs}ms`);
+  assert(rSettled.durationMs >= 800, `Expected run to survive past hardTimeoutSec during exit grace, elapsed=${rSettled.durationMs}ms`);
   assert.equal(readFileSync(rSettled.resultPath, 'utf8'), longReport);
 
   // 2. Active text-only streaming at hardTimeoutSec gets bounded finish grace and completes cleanly
@@ -318,10 +347,10 @@ test('hard timeout preserves full >10KB report on disk and grants bounded exit/s
       }
     };
     emit();
-    const iv = setInterval(emit, 95);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 3, streamFinishGraceRatio: 10, streamDeltaStaleSec: 1.5, settledExitGraceSec: 1.5 });
-  const rStream = await mStream.startRun({ role: 'review_deep', cwd: mStream.stateDir, prompt: 'stream finish', hardTimeoutSec: 0.55 }).completion;
+    const iv = setInterval(emit, 130);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 3, streamFinishGraceRatio: 10, streamDeltaStaleSec: 1.5, settledExitGraceSec: 1.5 });
+  const rStream = await mStream.startRun({ role: 'review_deep', cwd: mStream.stateDir, prompt: 'stream finish', hardTimeoutSec: 0.8 }).completion;
   assert.equal(rStream.status, 'completed');
-  assert(rStream.durationMs >= 550, `Expected run to finish past hardTimeoutSec via stream grace, elapsed=${rStream.durationMs}ms`);
+  assert(rStream.durationMs >= 800, `Expected run to finish past hardTimeoutSec via stream grace, elapsed=${rStream.durationMs}ms`);
   assert.equal(readFileSync(rStream.resultPath, 'utf8'), longReport);
 
   // 3. Streaming >10KB interrupted at hardTimeoutSec (grace=0) preserves full head-to-tail text in result.md while excerpt stays capped
@@ -371,14 +400,12 @@ test('hard timeout preserves full >10KB report on disk and grants bounded exit/s
     for (let i = 0; i < report.length; i += 2500) {
       console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:report.slice(i,i+2500)}}));
     }
-    setTimeout(() => {
-      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:report}]}}));
-      console.log(JSON.stringify({type:'agent_settled',aborted:false}));
-    }, 240);
-    setInterval(() => {}, 1000);`, { settledExitGraceSec: 0.45 });
-  const rHung = await mHungSettled.startRun({ role: 'review_routine', cwd: mHungSettled.stateDir, prompt: 'hung after settle', hardTimeoutSec: 0.55 }).completion;
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:report}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    setInterval(() => {}, 1000);`, { settledExitGraceSec: 1.2 });
+  const rHung = await mHungSettled.startRun({ role: 'review_routine', cwd: mHungSettled.stateDir, prompt: 'hung after settle', hardTimeoutSec: 0.9 }).completion;
   assert.equal(rHung.status, 'failed');
-  assert(rHung.durationMs >= 750, `Expected grace before forced kill, elapsed=${rHung.durationMs}ms`);
+  assert(rHung.durationMs >= 1100, `Expected grace before forced kill, elapsed=${rHung.durationMs}ms`);
   const hungMd = readFileSync(rHung.resultPath, 'utf8');
   assert(hungMd.includes('# P1-01 Head Marker'), 'Expected full finalText head preserved on forced kill');
   assert(hungMd.includes('# P2-99 Tail Marker'), 'Expected full finalText tail preserved on forced kill');
@@ -442,6 +469,109 @@ test('hard timeout grace blocks post-deadline fallback, enforces cap, and termin
   assert.equal(rEscape.error, 'Hard timeout exceeded');
   assert.equal(rEscape.softTimeoutExceeded, undefined, 'Stream grace must not fabricate softTimeoutExceeded when softTimeoutSec was not reached');
   assert(rEscape.durationMs < 2000, `Expected immediate termination on late tool call, elapsed=${rEscape.durationMs}ms`);
+});
+test('settling runs avoid false stall and finish cleanly via startAndWait short settle buffer', async t => {
+  const { dir, m } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'## 第二轮增量复审结论：Approve\\nDone.'}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    setTimeout(() => process.exit(0), 950);`, { settledExitGraceSec: 4, inspectTree: async () => ({ alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 0, activeChildren: [], childrenArgs: [], externalBuildDaemons: [] }) });
+  const postSettleHealths = [];
+  let sawSettledWhileRunning = false;
+  m.on('change', r => {
+    if (r.status === 'running' && r.settled) sawSettledWhileRunning = true;
+    if (sawSettledWhileRunning && postSettleHealths.at(-1) !== r.health) postSettleHealths.push(r.health);
+  });
+  const res = await startAndWait(m, { role: 'review_routine', cwd: dir, prompt: 'check settle', mode: 'auto', syncWaitSec: 0.9, idleTimeoutSec: 0.25 });
+  assert.equal(res.run.status, 'completed');
+  assert(sawSettledWhileRunning, 'Expected run.settled=true while waiting for Pi process cleanup');
+  assert(!postSettleHealths.includes('stalled'), `Settling process must not trigger stalled, saw: ${postSettleHealths.join(' -> ')}`);
+  assert.match(res.run.verdict, /第二轮增量复审结论：Approve/);
+
+  // message_end(stop) alone (without agent_settled) also suppresses false stall during exit cleanup
+  const { dir: d2, m: m2 } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Verdict: APPROVE'}]}}));
+    setTimeout(() => process.exit(0), 650);`, { settledExitGraceSec: 4, inspectTree: async () => ({ alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 0, activeChildren: [], childrenArgs: [], externalBuildDaemons: [] }) });
+  const stopHealths = [];
+  let sawStopSettled = false;
+  m2.on('change', r => {
+    if (r.status === 'running' && r.settled) sawStopSettled = true;
+    if (sawStopSettled && stopHealths.at(-1) !== r.health) stopHealths.push(r.health);
+  });
+  const r2 = await m2.startRun({ role: 'review_routine', cwd: d2, prompt: 'stop only settle', idleTimeoutSec: 0.2 }).completion;
+  assert.equal(r2.status, 'completed');
+  assert(sawStopSettled, 'Expected message_end(stop) to mark run as settled');
+  assert(!stopHealths.includes('stalled'), `message_end(stop) exit cleanup must not stall, saw: ${stopHealths.join(' -> ')}`);
+});
+test('pruneHistory enforces run count and events.jsonl byte caps while protecting active and recent runs', t => {
+  const { dir, m } = fixture(t, `console.log('{"type":"agent_settled"}')`, { autoPrune: false });
+  const now = Date.now();
+  const seed = (id, { status = 'completed', ageMs = 3600_000, evBytes = 4096 } = {}) => {
+    const rd = join(dir, 'runs', id);
+    mkdirSync(rd, { recursive: true });
+    const ts = now - ageMs;
+    writeFileSync(join(rd, 'result.md'), `report-${id}`);
+    writeFileSync(join(rd, 'events.jsonl'), 'x'.repeat(evBytes));
+    writeFileSync(join(rd, 'meta.json'), JSON.stringify({
+      runId: id, role: 'review_routine', status, health: status === 'running' ? 'healthy' : 'ended',
+      startedAt: ts - 1000, endedAt: status === 'running' ? undefined : ts, ownerPid: process.pid,
+      resultPath: join(rd, 'result.md'), eventsPath: join(rd, 'events.jsonl'),
+    }));
+  };
+  seed('run-active', { status: 'running', ageMs: 7200_000, evBytes: 8000 });
+  seed('run-old-1', { ageMs: 7200_000, evBytes: 5000 });
+  seed('run-old-2', { ageMs: 5400_000, evBytes: 5000 });
+  seed('run-old-3', { ageMs: 3600_000, evBytes: 5000 });
+  seed('run-recent', { ageMs: 30_000, evBytes: 5000 });
+
+  const before = m.getStorageStats();
+  assert.equal(before.runCount, 5);
+  assert.equal(before.finishedCount, 4);
+  assert.equal(before.eventsBytes, 28000);
+
+  const p1 = m.pruneHistory({ maxHistoryRuns: 3, maxEventsBytes: 6000, preserveRecentEventsMs: 15 * 60 * 1000 });
+  assert.equal(p1.removedRuns, 1);
+  assert(!existsSync(join(dir, 'runs', 'run-old-1')));
+  assert(existsSync(join(dir, 'runs', 'run-active', 'events.jsonl')), 'Must never prune active run');
+  assert.equal(p1.prunedEvents, 2);
+  assert(!existsSync(join(dir, 'runs', 'run-old-2', 'events.jsonl')));
+  assert(!existsSync(join(dir, 'runs', 'run-old-3', 'events.jsonl')));
+  assert.equal(readFileSync(join(dir, 'runs', 'run-old-2', 'result.md'), 'utf8'), 'report-run-old-2', 'Must preserve result.md when pruning events.jsonl');
+  assert(existsSync(join(dir, 'runs', 'run-recent', 'events.jsonl')), 'Must protect recently finished events.jsonl');
+
+  const p2 = m.pruneHistory({ maxHistoryRuns: 80, maxEventsBytes: 0, preserveRecentEventsMs: 0, pruneAllEvents: true });
+  assert.equal(p2.prunedEvents, 1);
+  assert(!existsSync(join(dir, 'runs', 'run-recent', 'events.jsonl')));
+  assert(existsSync(join(dir, 'runs', 'run-active', 'events.jsonl')));
+  const prunedMeta = m.getRun('run-recent');
+  assert.equal(prunedMeta.eventsPath, null);
+  assert.equal(prunedMeta.eventsPruned, true);
+
+  // Safety checks: default autoPrune keeps >80 finished reports intact, never follows external eventsPath or mismatched runId
+  const externalFile = join(dir, 'outside-events.jsonl');
+  writeFileSync(externalFile, 'precious-outside-data');
+  const spoofDir = join(dir, 'runs', 'spoof-dir');
+  mkdirSync(spoofDir, { recursive: true });
+  writeFileSync(join(spoofDir, 'events.jsonl'), 'spoof-local');
+  writeFileSync(join(spoofDir, 'meta.json'), JSON.stringify({
+    runId: 'run-active', status: 'completed', endedAt: now - 9000_000,
+    eventsPath: externalFile,
+  }));
+  const extRefDir = join(dir, 'runs', 'ext-ref-dir');
+  mkdirSync(extRefDir, { recursive: true });
+  writeFileSync(join(extRefDir, 'events.jsonl'), 'local-ev');
+  writeFileSync(join(extRefDir, 'meta.json'), JSON.stringify({
+    runId: 'ext-ref-dir', status: 'completed', endedAt: now - 9000_000,
+    eventsPath: externalFile,
+  }));
+  for (let i = 0; i < 90; i++) seed(`bulk-${i}`, { ageMs: 7200_000 + i * 1000, evBytes: 100 });
+  const mAuto = new PiRunManager({ stateDir: dir, autoPrune: true });
+  t.after(() => mAuto.shutdown());
+  assert(existsSync(join(dir, 'runs', 'bulk-89', 'result.md')), 'Default autoPrune must NOT delete finished report directories');
+  assert(existsSync(join(dir, 'runs', 'run-active', 'events.jsonl')), 'Mismatched meta.runId must never touch active run');
+  const pExt = mAuto.pruneHistory({ maxEventsBytes: 0, preserveRecentEventsMs: 0, pruneAllEvents: true });
+  assert.equal(pExt.removedRuns, 0, 'pruneAllEvents must never remove run directories');
+  assert(existsSync(externalFile), 'Prune must never delete external eventsPath outside the run directory');
+  assert(!existsSync(join(extRefDir, 'events.jsonl')), 'Prune must delete the canonical local events.jsonl');
 });
 test('completed run with empty final text does not fabricate an interrupted report or republish prior interim verdicts', async t => {
   const { dir, m } = fixture(t, `console.log(JSON.stringify({type:'turn_start'}));

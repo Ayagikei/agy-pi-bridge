@@ -9,13 +9,7 @@ import { byteCap, formatRunSummaryText } from '../lib/format.mjs';
 
 // A short-lived CLI must not strand a running Pi with nobody draining its pipes.
 async function background(params,stateDir){
-  const started=await spawnDetachedRun(params,{stateDir});
-  if(params.mode!=='async'){
-    const m=new PiRunManager({stateDir});
-    const wait=params.syncWaitSec ?? m.roleRegistry.get(started.run.role)?.syncWaitSec ?? 90;
-    started.run=await m.waitForRun(started.run.runId,Math.min(140,Math.max(0,wait))*1000);
-  }
-  return started;
+  return startAndWait(new PiRunManager({stateDir,detachedRuns:true}),params);
 }
 function report(runs,json,waitCmd){
   if(!json)return byteCap(runs.map(r=>formatRunSummaryText(r,{waitCmd})).join('\n\n'),5999);

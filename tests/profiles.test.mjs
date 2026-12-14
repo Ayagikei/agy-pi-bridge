@@ -21,6 +21,8 @@ test('role policies preserve device shell access and reload overrides across reg
   assert.equal(a.get('review_routine').allowMcp,false);
   assert.equal(a.get('accept_mobile').allowMcp,true);
   assert.equal(a.get('explore_fast').sessionMode,'ephemeral');
+  assert.equal(a.get('explore_broad').sessionMode,'ephemeral');
+  assert.equal(a.get('explore_deep').sessionMode,'persistent');
   const roMcpExcludes=computeEffectiveExcludeTools(a.get('review_deep'),{allowedMcpServers:['firebase']});
   assert(roMcpExcludes.includes('bash'));
   assert(roMcpExcludes.includes('codemode'));

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -85,4 +85,49 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
 });
 test('MCP framed request counts bytes, not Unicode code units',async t=>{
   const {dir,env}=fixture(t);const p=spawn(process.execPath,['bin/mcp-server.mjs','--state-dir='+dir],{env});const text=JSON.stringify({jsonrpc:'2.0',id:'🧪',method:'ping'});const out=[];p.stdout.on('data',c=>out.push(c));p.stdin.end(`Content-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);await once(p,'close');const [header,body]=Buffer.concat(out).toString().split('\r\n\r\n');assert.equal(header,'Content-Length: '+Buffer.byteLength(body));assert.equal(JSON.parse(body).id,'🧪');
+});
+test('bin/mcp-server.sh resolves Node >=22 under minimal/older PATH, prepends NODE_DIR, and rejects old Node',async t=>{
+  const {dir}=fixture(t);
+  // 1. Fake Node 18 ahead of valid Node on PATH must be skipped and valid Node prepended for child processes
+  const oldBin=join(dir,'old-bin'), goodBin=join(dir,'good-bin');
+  mkdirSync(oldBin,{recursive:true}); mkdirSync(goodBin,{recursive:true});
+  writeFileSync(join(oldBin,'node'),`#!/bin/sh\nif [ "$1" = "-e" ]; then exit 1; fi\necho "WRONG_OLD_NODE" >&2\nexit 99\n`,{mode:0o755});
+  const markerFile=join(dir,'good-node-used');
+  writeFileSync(join(goodBin,'node'),`#!/bin/sh\nif [ "$1" != "-e" ]; then printf '%s' "$PATH" > "${markerFile}"; fi\nexec "${process.execPath}" "$@"\n`,{mode:0o755});
+  const p=spawn('/bin/sh',['bin/mcp-server.sh','--state-dir='+dir],{env:{HOME:dir,PATH:`${oldBin}:${goodBin}:/usr/bin:/bin`}});
+  const out=[], err=[]; p.stdout.on('data',c=>out.push(c)); p.stderr.on('data',c=>err.push(c));
+  p.stdin.end(JSON.stringify({jsonrpc:'2.0',id:99,method:'ping'})+'\n');
+  const [code]=await once(p,'close');
+  assert.equal(code,0,Buffer.concat(err).toString());
+  assert.deepEqual(JSON.parse(Buffer.concat(out).toString().trim()),{jsonrpc:'2.0',id:99,result:{}});
+  assert(readFileSync(markerFile,'utf8').startsWith(goodBin + ':'), 'Expected goodBin prepended ahead of oldBin on PATH');
+
+  // 2. Non-'node' runtime name (e.g. agy-node) must shim `node` ahead of oldBin so child `#!/usr/bin/env node` resolves >=22
+  const agyBin=join(dir,'agy-bin'); mkdirSync(agyBin,{recursive:true});
+  const agyNode=join(agyBin,'agy-node');
+  const shimMarker=join(dir,'agy-node-path');
+  writeFileSync(agyNode,`#!/bin/sh\nif [ "$1" != "-e" ]; then command -v node > "${shimMarker}"; fi\nexec "${process.execPath}" "$@"\n`,{mode:0o755});
+  const pAgy=spawn('/bin/sh',['bin/mcp-server.sh','--state-dir='+dir],{env:{HOME:dir,AGY_PI_BRIDGE_STATE_DIR:dir,AGY_NODE_BIN:agyNode,PATH:`${oldBin}:/usr/bin:/bin`}});
+  const outAgy=[], errAgy=[]; pAgy.stdout.on('data',c=>outAgy.push(c)); pAgy.stderr.on('data',c=>errAgy.push(c));
+  pAgy.stdin.end(JSON.stringify({jsonrpc:'2.0',id:100,method:'ping'})+'\n');
+  const [agyCode]=await once(pAgy,'close');
+  assert.equal(agyCode,0,Buffer.concat(errAgy).toString());
+  assert.deepEqual(JSON.parse(Buffer.concat(outAgy).toString().trim()),{jsonrpc:'2.0',id:100,result:{}});
+  assert.equal(readFileSync(shimMarker,'utf8').trim(),join(dir,'.node-shim','node'));
+
+  // 2b. Non-'node' runtime with no HOME / state dir must fail explicitly rather than falling back to shared /tmp
+  const pNoHome=spawn('/bin/sh',['bin/mcp-server.sh','--state-dir='+dir],{env:{AGY_NODE_BIN:agyNode,PATH:`${oldBin}:/usr/bin:/bin`}});
+  const errNoHome=[]; pNoHome.stderr.on('data',c=>errNoHome.push(c));
+  pNoHome.stdin.end();
+  const [noHomeCode]=await once(pNoHome,'close');
+  assert.equal(noHomeCode,127);
+  assert.match(Buffer.concat(errNoHome).toString(),/Cannot create private Node shim/);
+
+  // 3. Explicit AGY_NODE_BIN pointing to Node <22 must fail clearly with exit 127
+  const pOld=spawn('/bin/sh',['bin/mcp-server.sh','--state-dir='+dir],{env:{HOME:dir,PATH:'/usr/bin:/bin',AGY_NODE_BIN:join(oldBin,'node')}});
+  const errOld=[]; pOld.stderr.on('data',c=>errOld.push(c));
+  pOld.stdin.end();
+  const [oldCode]=await once(pOld,'close');
+  assert.equal(oldCode,127);
+  assert.match(Buffer.concat(errOld).toString(),/older than Node\.js 22/);
 });

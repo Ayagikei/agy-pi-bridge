@@ -65,11 +65,9 @@ Windows PowerShell：
 git clone https://github.com/Ayagikei/agy-pi-bridge.git
 cd agy-pi-bridge
 .\install.ps1
-# 或目录联接开发安装：
-.\install.ps1 --link
 ```
 
-### 方式二：直接克隆到 Antigravity 插件目录
+### 方式二：直接克隆到 Antigravity 插件目录（macOS / Linux 具备 `/bin/sh` 环境）
 
 ```bash
 git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins/agy-pi-bridge
@@ -163,11 +161,14 @@ git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins
 
 | 角色 ID | 分类 | 默认安全护栏 | 会话模式 |
 | :--- | :--- | :--- | :--- |
-| `explore_fast` / `explore_broad` / `explore_deep` | 探索 | 只读（排除 `edit,write,bash`）、单层执行（禁用子代理） | Ephemeral |
+| `explore_fast` / `explore_broad` | 探索 | 只读（排除 `edit,write,bash`）、单层执行（禁用子代理） | Ephemeral |
+| `explore_deep` | 探索 | 只读深度追踪（排除 `edit,write,bash`）、单层执行（禁用子代理） | Persistent |
 | `implement_logic` / `implement_complex` / `implement_hard` | 实现 | 直接修改源码、单层执行（禁用子代理防孤儿挂起） | Persistent |
 | `review_routine` / `review_deep` | 审查 | 只读、单层执行、结构化分级审查契约 | Persistent |
 | `accept_mobile` | 验收 | 仓库源码只读（排除 `edit,write`，保留 `bash`）、强制 `deviceSerial` 设备互斥锁 | Persistent |
 | `accept_orchestrator` | 验收 | 仓库源码只读（排除 `edit,write`）、允许调度只读验收子代理 | Persistent |
+
+> **会话持久化与清理说明**：`explore_deep` 默认开启 `persistent` 以便长耗时深度调研超时后支持 `resumeRunId` 续跑；如不希望保留 Pi 原生会话，可在角色中覆写 `sessionMode: "ephemeral"`。Bridge 的「瘦身日志」「清理历史」及 `--purge-state` 仅清理 `~/.gemini/antigravity/plugin_state/agy-pi-bridge/` 下的文件，不会删除 Pi 自身保存的会话历史。Windows 用户请直接运行 `.\install.ps1`（不加 `--link`），安装脚本会自动将 `mcp_config.json` 改写为本机 Node.js 可执行文件而非 `/bin/sh`。
 
 ---
 

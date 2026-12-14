@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "bridge": {
-      "command": "node",
+      "command": "/bin/sh",
       "args": [
-        "${PLUGIN_ROOT}/bin/mcp-server.mjs"
+        "${PLUGIN_ROOT}/bin/mcp-server.sh"
       ]
     }
   }

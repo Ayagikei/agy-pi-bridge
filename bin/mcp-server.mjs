@@ -26,7 +26,7 @@ function result(text,structuredContent={},isError=false){
   while(size()>8300 && value.content[0].text.length>1) value.content[0].text=truncateText(value.content[0].text,Math.max(1,Math.floor(value.content[0].text.length*.8)));
   return value;
 }
-function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,elapsedMs:r.durationMs ?? (r.startedAt && (r.status==='running'||r.status==='queued') ? Math.max(0,Date.now()-r.startedAt) : (r.elapsedMs ?? 0)),turnCount:r.turnCount || 0,toolCount:r.toolCount || 0,lastTool:r.lastTool || null,lastProgress:r.lastProgress || null,softTimeoutExceeded:Boolean(r.softTimeoutExceeded),label:r.label || null,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath};}
+function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,settled:Boolean(r.settled),elapsedMs:r.durationMs ?? (r.startedAt && (r.status==='running'||r.status==='queued') ? Math.max(0,Date.now()-r.startedAt) : (r.elapsedMs ?? 0)),turnCount:r.turnCount || 0,toolCount:r.toolCount || 0,lastTool:r.lastTool || null,lastProgress:r.lastProgress || null,softTimeoutExceeded:Boolean(r.softTimeoutExceeded),label:r.label || null,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath || null,eventsPruned:Boolean(r.eventsPruned)};}
 function parseJsonField(obj, key, expected) {
   const val = obj?.[key];
   if (typeof val !== 'string') return;
@@ -147,7 +147,7 @@ async function dispatch(text,framed) {
   try {
     let value;
     switch(method) {
-      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.7'}}; break;
+      case 'initialize': value={protocolVersion:['2024-11-05','2025-03-26'].includes(params.protocolVersion)?params.protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'agy-pi-bridge',version:'0.2.8'}}; break;
       case 'ping': value={}; break;
       case 'tools/list': value={tools}; break;
       case 'tools/call':

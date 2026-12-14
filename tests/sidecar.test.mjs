@@ -177,6 +177,19 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     assert.equal(missingRunRes.status, 404);
     assert.equal((await missingRunRes.json()).error, 'Unknown run: missing-run-id-xyz');
 
+    const stWithStorage = await (await fetch(`${base}/api/state`, { headers })).json();
+    assert.equal(stWithStorage.storage.runCount, 1);
+    assert(stWithStorage.storage.eventsBytes > 0);
+
+    const pruned = await (await fetch(`${base}/api/runs/prune-events`, { method: 'POST', headers, body: '{}' })).json();
+    assert.equal(pruned.removedRuns, 0);
+    assert.equal(pruned.prunedEvents, 1);
+    assert(pruned.freedBytes > 0);
+    const detailAfterPrune = await (await fetch(`${base}/api/runs/${started.run.runId}`, { headers })).json();
+    assert.match(detailAfterPrune.detail.resultText, /APPROVE/);
+    assert.equal(detailAfterPrune.detail.eventsPath, null);
+    assert.equal(detailAfterPrune.detail.eventsPruned, true);
+
     const cleared = await (await fetch(`${base}/api/runs/clear-history`, { method: 'POST', headers, body: '{}' })).json();
     assert.equal(cleared.removed, 1);
 

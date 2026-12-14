@@ -62,11 +62,9 @@ Windows PowerShell:
 git clone https://github.com/Ayagikei/agy-pi-bridge.git
 cd agy-pi-bridge
 .\install.ps1
-# Or junction link install:
-.\install.ps1 --link
 ```
 
-### Option 2: Direct clone into Antigravity's plugins folder
+### Option 2: Direct clone into Antigravity's plugins folder (macOS / Linux with `/bin/sh`)
 
 ```bash
 git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins/agy-pi-bridge
@@ -160,11 +158,14 @@ Overrides are stored in `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profil
 
 | Role ID | Category | Default Guardrails | Session |
 | :--- | :--- | :--- | :--- |
-| `explore_fast` / `explore_broad` / `explore_deep` | Explore | Read-only (`edit,write,bash` excluded), leaf (`no subagents`) | Ephemeral |
+| `explore_fast` / `explore_broad` | Explore | Read-only (`edit,write,bash` excluded), leaf (`no subagents`) | Ephemeral |
+| `explore_deep` | Explore | Read-only deep trace (`edit,write,bash` excluded), leaf (`no subagents`) | Persistent |
 | `implement_logic` / `implement_complex` / `implement_hard` | Implement | Direct edits, leaf (`no subagents`) | Persistent |
 | `review_routine` / `review_deep` | Review | Read-only, leaf, prioritized findings contract | Persistent |
 | `accept_mobile` | Accept | Repo read-only (`edit,write` excluded), `bash` enabled, `deviceSerial` mutex lock | Persistent |
 | `accept_orchestrator` | Accept | Repo read-only (`edit,write` excluded), subagents allowed | Persistent |
+
+> **Session persistence & cleanup note:** `explore_deep` defaults to `persistent` so long deep-trace runs can be resumed via `resumeRunId` if interrupted; override `sessionMode: "ephemeral"` if you prefer `--no-session`. Bridge history cleanup (`Prune Events`, `Clear Finished Runs`, `--purge-state`) only manages files under `~/.gemini/antigravity/plugin_state/agy-pi-bridge/` and does not delete Pi's own native session history. On Windows, install with `.\install.ps1` (without `--link`) so `mcp_config.json` automatically uses the native Node.js executable instead of `/bin/sh`.
 
 ---
 
