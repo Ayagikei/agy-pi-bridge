@@ -5,17 +5,14 @@ import { parseArgs } from 'node:util';
 import { callSidecarBridge, getSharedStateDir, readLiveBridgeInfo } from '../lib/bridge.mjs';
 import { PiRunManager, active, spawnDetachedRun, startAndWait, waitCommand } from '../lib/run-manager.mjs';
 import { listAvailableModels, formatModelListText } from '../lib/profiles.mjs';
-import { byteCap, formatRunSummaryText } from '../lib/format.mjs';
+import { formatMultiRunJson, formatMultiRunReport, formatRunSummaryText } from '../lib/format.mjs';
 
 // A short-lived CLI must not strand a running Pi with nobody draining its pipes.
 async function background(params,stateDir){
   return startAndWait(new PiRunManager({stateDir,detachedRuns:true}),params);
 }
 function report(runs,json,waitCmd){
-  if(!json)return byteCap(runs.map(r=>formatRunSummaryText(r,{waitCmd})).join('\n\n'),5999);
-  let out=JSON.stringify({runs:runs.map(r=>({runId:r.runId,role:r.role,status:r.status,health:r.health,exitCode:r.exitCode,error:r.error,verdict:r.verdict,resultPath:r.resultPath,eventsPath:r.eventsPath})),waitCommand:waitCmd});
-  if(Buffer.byteLength(out)>5999)out=JSON.stringify({count:runs.length,summary:byteCap(runs.map(r=>`${r.runId} ${r.status}/${r.health}`).join('; '),4800)});
-  return out;
+  return json ? formatMultiRunJson(runs,{maxBytes:5999,waitCmd}) : formatMultiRunReport(runs,{maxBytes:5999,waitCmd});
 }
 async function wait(ids,options,dir,info,get){
   if(!ids.length || !['all','any'].includes(options.mode || 'all')) throw Error('wait expects run IDs and mode all or any');

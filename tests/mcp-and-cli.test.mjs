@@ -25,6 +25,48 @@ test('wait returns stalled, cancelled, failed and any/all outcomes without cance
   }
   for(const [id,code] of [['s',124],['c',130],['f',1]])await assert.rejects(cli('wait',id),e=>e.code===code && JSON.parse(e.stdout).runs[0].runId===id);
   assert.equal(JSON.parse((await cli('status','s')).stdout).runs[0].status,'running');await cli('wait','busy','ok','--mode','any');await assert.rejects(cli('wait','busy','ok','--timeout','0'),e=>e.code===124);
+
+  // Multi-run text & json wait never clips trailing run headers or resultPaths under 6KB cap
+  const cliText = (...args) => promisify(execFile)(process.execPath, ['bin/agy-pi.mjs', ...args, '--state-dir', dir], { env: process.env, timeout: 10000 });
+  for (const n of [1, 2, 3]) {
+    const id = `multi-${n}`, p = join(dir, 'runs', id);
+    mkdirSync(p, { recursive: true });
+    writeFileSync(join(p, 'meta.json'), JSON.stringify({
+      runId: id, role: 'review_deep', status: 'completed', health: 'ended', exitCode: 0,
+      startedAt: Date.now() - 120000, durationMs: 120000, turnCount: 30, toolCount: 200,
+      sessionId: `msess-${n}`, verdict: `Verdict: APPROVE_${n}`,
+      resultPath: join(p, 'result.md'), eventsPath: join(p, 'events.jsonl'),
+      excerpt: `Verdict: APPROVE_${n}\n审查报告-${n}: ` + '详尽分析内容'.repeat(300),
+    }));
+  }
+  const textWait = (await cliText('wait', 'multi-1', 'multi-2', 'multi-3', '--mode', 'all')).stdout;
+  assert(Buffer.byteLength(textWait) <= 6000);
+  for (const n of [1, 2, 3]) {
+    assert(textWait.includes(`multi-${n} | review_deep`));
+    assert(textWait.includes(join(dir, 'runs', `multi-${n}`, 'result.md')));
+    assert(textWait.includes(`审查报告-${n}:`));
+  }
+  const jsonWait = JSON.parse((await cli('wait', 'multi-1', 'multi-2', 'multi-3', '--mode', 'all')).stdout);
+  assert.equal(jsonWait.runs.length, 3);
+  assert.equal(jsonWait.runs[2].resultPath, join(dir, 'runs', 'multi-3', 'result.md'));
+
+  // 10 runs with long Chinese verdicts trigger JSON fallback tier while preserving all 10 resultPaths under 6KB
+  const tenIds = [];
+  for (let i = 0; i < 10; i++) {
+    const id = `33333333-3333-4000-8000-${String(i).padStart(12, '0')}`, p = join(dir, 'runs', id);
+    tenIds.push(id);
+    mkdirSync(p, { recursive: true });
+    writeFileSync(join(p, 'meta.json'), JSON.stringify({
+      runId: id, role: 'review_deep', status: 'completed', health: 'ended', exitCode: 0,
+      verdict: '审查结论：' + '超长中文复审说明'.repeat(20),
+      resultPath: join(p, 'result.md'), eventsPath: join(p, 'events.jsonl'),
+    }));
+  }
+  const tenJsonRaw = (await cli('wait', ...tenIds, '--mode', 'all')).stdout;
+  assert(Buffer.byteLength(tenJsonRaw) <= 6000);
+  const tenJson = JSON.parse(tenJsonRaw);
+  assert.equal(tenJson.runs.length, 10);
+  assert.equal(tenJson.runs[9].resultPath, join(dir, 'runs', tenIds[9], 'result.md'));
 });
 test('MCP sync deadline returns a usable run ID; result stays bounded and batch rejects duplicate devices',async t=>{
   const {dir,env,cli}=fixture(t);const proc=spawn(process.execPath,['bin/mcp-server.mjs','--state-dir='+dir],{env,stdio:['pipe','pipe','inherit']});

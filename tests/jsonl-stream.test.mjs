@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsonlLineSplitter, PiEventTracker } from '../lib/jsonl-stream.mjs';
-import { buildInterruptedResult, extractHighlights, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
+import { buildInterruptedResult, extractHighlights, formatMultiRunJson, formatMultiRunReport, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
 
 test('JSONL splits only LF, even across single-byte UTF-8 chunks',()=>{
   const values=[], parser=new JsonlLineSplitter(l=>values.push(JSON.parse(l)));
@@ -101,6 +101,112 @@ test('summaries preserve evidence paths within UTF-8 byte budget and deduplicate
   const text=formatRunSummaryText({...h,resultPath:'/a/result.md',eventsPath:'/a/events.jsonl',excerpt:'🧪'.repeat(6000)});assert(Buffer.byteLength(text)<=8000);assert.match(text,/\/a\/result.md/);assert(!text.includes('\ufffd'));
   const dup=formatRunSummaryText({runId:'r1',role:'review_routine',status:'failed',health:'ended',startedAt:Date.now(),resultPath:'/a/r.md',eventsPath:'/a/e.jsonl',error:'boom',excerpt:'boom'});
   assert.equal(dup.split('boom').length-1,1);
+
+  // Multi-run report fairly allocates bytes so every run keeps status header, session, resultPath, verdict, and body preview
+  const longRuns = [1, 2, 3].map(n => ({
+    runId: `run-${n}`, role: 'review_deep', model: 'openai/test', status: 'failed', health: 'ended',
+    startedAt: Date.now() - 1200000, durationMs: 1200400, turnCount: 40 + n, toolCount: 250 + n,
+    sessionId: `sess-${n}`, error: 'Hard timeout exceeded', verdict: `Verdict: NEEDS_FIX_${n}`,
+    resultPath: `/tmp/runs/run-${n}/result.md`, eventsPath: `/tmp/runs/run-${n}/events.jsonl`,
+    excerpt: `Verdict: NEEDS_FIX_${n}\n审查正文块-${n}-` + '中文内容'.repeat(400),
+  }));
+  const multi = formatMultiRunReport(longRuns, { maxBytes: 5999 });
+  assert(Buffer.byteLength(multi) <= 5999);
+  assert(!multi.includes('\ufffd'));
+  for (const n of [1, 2, 3]) {
+    assert(multi.includes(`run-${n} | review_deep`), `Missing header for run-${n}`);
+    assert(multi.includes(`session=sess-${n}`), `Missing session for run-${n}`);
+    assert(multi.includes(`/tmp/runs/run-${n}/result.md`), `Missing resultPath for run-${n}`);
+    assert(multi.includes(`Verdict: NEEDS_FIX_${n}`), `Missing verdict for run-${n}`);
+    assert(multi.includes(`审查正文块-${n}-`), `Missing body excerpt for run-${n}`);
+    assert.equal(multi.split(`Verdict: NEEDS_FIX_${n}`).length - 1, 1, `Verdict should not duplicate for run-${n}`);
+  }
+
+  // Water-filling transfers unused budget from short runs to longer runs
+  const mixed = formatMultiRunReport([
+    { runId: 'short-1', role: 'explore_fast', status: 'completed', health: 'ended', durationMs: 1000, resultPath: '/tmp/s1/result.md', excerpt: 'tiny ok' },
+    { runId: 'long-2', role: 'review_deep', status: 'completed', health: 'ended', durationMs: 5000, resultPath: '/tmp/l2/result.md', excerpt: 'HEAD-2 ' + 'A'.repeat(4000) },
+  ], { maxBytes: 2400 });
+  assert(Buffer.byteLength(mixed) <= 2400);
+  assert(mixed.includes('tiny ok'));
+  assert(mixed.includes('HEAD-2 ' + 'A'.repeat(1200)));
+
+  // Partial-prefix verdict must NOT strip body text, and long truncated verdict must keep full tail in body
+  const prefixOut = formatMultiRunReport([
+    { runId: 'p1', role: 'review_routine', status: 'completed', health: 'ended', durationMs: 1000, verdict: 'Verdict: PASS', excerpt: 'Verdict: PASS_WITH_WARNINGS\nDetail body' },
+    { runId: 'p2', role: 'review_routine', status: 'completed', health: 'ended', durationMs: 1000, verdict: '结论：' + '很长结论'.repeat(30) + 'TAIL_END', excerpt: '结论：' + '很长结论'.repeat(30) + 'TAIL_END\nMore details' },
+  ], { maxBytes: 5999 });
+  assert(prefixOut.includes('Verdict: PASS_WITH_WARNINGS'), 'Must not partially strip first line');
+  assert(prefixOut.includes('TAIL_END'), 'Must not drop tail of truncated long verdict');
+
+  // Realistic UUID + long paths trigger Tier 2 compact 2-line fallback while preserving all resultPaths
+  const manyCompact = Array.from({ length: 24 }, (_, i) => {
+    const id = `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    return {
+      runId: id, role: 'review_routine', model: 'openai/test-model', status: 'completed', health: 'ended',
+      durationMs: 10000, turnCount: 5, toolCount: 20, sessionId: `sess-${id}`,
+      resultPath: `/home/user/.gemini/antigravity/plugin_state/agy-pi-bridge/runs/${id}/result.md`,
+      eventsPath: `/home/user/.gemini/antigravity/plugin_state/agy-pi-bridge/runs/${id}/events.jsonl`,
+      excerpt: 'Long report '.repeat(300),
+    };
+  });
+  const compactOut = formatMultiRunReport(manyCompact, { maxBytes: 5999 });
+  assert(Buffer.byteLength(compactOut) <= 5999);
+  assert(compactOut.includes('00000000-0000-4000-8000-000000000023'));
+  assert(compactOut.includes('/00000000-0000-4000-8000-000000000023/result.md'));
+
+  // Tight maxBytes (64B) preserves all minimal status lines without fixed-floor overflow clipping
+  const tight64 = formatMultiRunReport([
+    { runId: 'a', status: 'completed', health: 'ended', resultPath: '/very/long/path/a/result.md' },
+    { runId: 'b', status: 'completed', health: 'ended', resultPath: '/very/long/path/b/result.md' },
+    { runId: 'c', status: 'completed', health: 'ended', resultPath: '/very/long/path/c/result.md' },
+  ], { maxBytes: 64 });
+  assert(Buffer.byteLength(tight64) <= 64);
+  assert(tight64.includes('a completed/ended') && tight64.includes('b completed/ended') && tight64.includes('c completed/ended'));
+  assert.equal(formatMultiRunReport(manyCompact, { maxBytes: 0 }), '');
+
+  // formatMultiRunJson: 25 runs with realistic UUIDs & long Chinese verdicts genuinely force Tier 3 (verdict omitted, all resultPaths preserved)
+  const tier3Runs = Array.from({ length: 25 }, (_, i) => {
+    const id = `11111111-1111-4000-8000-${String(i).padStart(12, '0')}`;
+    return {
+      runId: id, role: 'review_deep', status: 'completed', health: 'ended', exitCode: 0,
+      verdict: '审查结论：' + '详尽中文结论说明'.repeat(20),
+      resultPath: `/home/user/.gemini/antigravity/plugin_state/agy-pi-bridge/runs/${id}/result.md`,
+      eventsPath: `/home/user/.gemini/antigravity/plugin_state/agy-pi-bridge/runs/${id}/events.jsonl`,
+    };
+  });
+  const jsonTier3 = formatMultiRunJson(tier3Runs, { maxBytes: 5999 });
+  assert(Buffer.byteLength(jsonTier3) <= 5999);
+  const parsedTier3 = JSON.parse(jsonTier3);
+  assert.equal(parsedTier3.runs.length, 25);
+  assert.equal(parsedTier3.runs[0].verdict, undefined, 'Expected Tier 3 essential payload without verdict');
+  assert.equal(parsedTier3.runs[24].resultPath, tier3Runs[24].resultPath);
+
+  // 120 runs (117 running/healthy + trailing stalled, cancelled, failed) genuinely force Tier 4 JSON truncation & Tier 3 text truncation with strict severity order
+  const hugeBatch = Array.from({ length: 120 }, (_, i) => {
+    const id = `22222222-2222-4000-8000-${String(i).padStart(12, '0')}`;
+    const base = { runId: id, role: 'review_deep', resultPath: `/home/user/.gemini/antigravity/plugin_state/agy-pi-bridge/runs/${id}/result.md` };
+    if (i === 117) return { ...base, status: 'running', health: 'stalled', exitCode: null };
+    if (i === 118) return { ...base, status: 'cancelled', health: 'ended', exitCode: 130 };
+    if (i === 119) return { ...base, status: 'failed', health: 'ended', exitCode: 1 };
+    return { ...base, status: 'running', health: 'healthy', exitCode: null };
+  });
+  const jsonTier4 = formatMultiRunJson(hugeBatch, { maxBytes: 5999 });
+  assert(Buffer.byteLength(jsonTier4) <= 5999);
+  const parsedTier4 = JSON.parse(jsonTier4);
+  assert.equal(parsedTier4.count, 120);
+  assert.equal(parsedTier4.truncated, true, 'Expected Tier 4 JSON truncation for 120 UUID runs');
+  assert(parsedTier4.omitted > 0);
+  assert(parsedTier4.summary.startsWith(
+    '22222222-2222-4000-8000-000000000119 failed/ended; 22222222-2222-4000-8000-000000000118 cancelled/ended; 22222222-2222-4000-8000-000000000117 running/stalled',
+  ), 'Severity order must place failed > cancelled > stalled ahead of running');
+
+  const textTier3 = formatMultiRunReport(hugeBatch, { maxBytes: 5999 });
+  assert(Buffer.byteLength(textTier3) <= 5999);
+  assert(textTier3.startsWith(
+    '22222222-2222-4000-8000-000000000119 failed/ended\n22222222-2222-4000-8000-000000000118 cancelled/ended\n22222222-2222-4000-8000-000000000117 running/stalled',
+  ), 'Text Tier 3 must keep intact severity-ordered lines ahead of running');
+  assert.match(textTier3, /\.\.\. \(\+\d+ more\)$/);
 });
 test('stalled and failed summaries include self-contained recent tools and process diagnostics',()=>{
   const stalled=formatRunSummaryText({

@@ -445,10 +445,10 @@ test('hard timeout grace blocks post-deadline fallback, enforces cap, and termin
     setInterval(() => {
       console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'chunk-' + (++n) + '\\n'}}));
     }, 50);`, { minHardTimeoutForStreamGraceSec: 0, streamFinishGraceSec: 0.35, streamFinishGraceRatio: 10, streamDeltaStaleSec: 1 });
-  const rCap = await mCap.startRun({ role: 'review_routine', cwd: mCap.stateDir, prompt: 'infinite stream', hardTimeoutSec: 0.4 }).completion;
+  const rCap = await mCap.startRun({ role: 'review_routine', cwd: mCap.stateDir, prompt: 'infinite stream', hardTimeoutSec: 0.65 }).completion;
   assert.equal(rCap.status, 'failed');
   assert.equal(rCap.error, 'Hard timeout exceeded');
-  assert(rCap.durationMs >= 700, `Expected run to consume stream grace cap before stopping, elapsed=${rCap.durationMs}ms`);
+  assert(rCap.durationMs >= 900, `Expected run to consume stream grace cap before stopping, elapsed=${rCap.durationMs}ms`);
   assert(readFileSync(rCap.resultPath, 'utf8').includes('chunk-1'));
 
   // 3. Starting a tool call or new turn after entering grace terminates immediately

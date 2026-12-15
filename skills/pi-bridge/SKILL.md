@@ -18,7 +18,7 @@ Call via `call_mcp_tool(ServerName: "agy-pi-bridge_bridge", ToolName: "<tool>", 
    - `mode`: `"auto"` (default; waits up to `syncWaitSec <= 140` and gracefully degrades to async `runId` + `waitCommand` without killing), `"sync"`, or `"async"` (returns immediately).
    - Optional overrides: `resumeRunId` (one-shot resume of a finished/cancelled persistent run — auto-inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, `thinking`, `allowMcp`, `allowedMcpServers`, so `role` and `cwd` can be omitted), `allowMcp` (enable external MCP on `readOnly` roles while still hard-blocking `edit/write/bash/codemode/mcp__node_repl*`), `allowedMcpServers` (optional server-name prompt scope hint, e.g. `["firebase"]`; implies `allowMcp: true`), `sessionId` (explicit Pi session), `whitelist` (files allowed to edit), `deviceSerial` (required for `accept_mobile`; enforces device mutex), `model`, `thinking`, `label`, `idleTimeoutSec`, `hardTimeoutSec`, `extraSystemPrompt`.
 
-2. **`pi_batch_run`** — Start multiple independent tasks concurrently in one call (rejects duplicate `deviceSerial` before spawning) and receive one aggregated `waitCommand`.
+2. **`pi_batch_run`** — Start multiple independent tasks concurrently in one call (rejects duplicate `deviceSerial` before spawning) and receive one aggregated `waitCommand` (multi-run `wait` prioritizes each run's status and preserves result paths when the output budget permits). For very large trees (100+ files), split reviews by module or raise `hardTimeoutSec` explicitly; finished persistent runs (`review_*`, `explore_deep`) with a retained session can be resumed via `resumeRunId`.
 
 3. **`pi_status`** — Live health snapshot (`healthy` / `busy_child` / `stalled`), turn/tool counts, current tool, idle seconds, and subprocess CPU state.
 
@@ -41,7 +41,7 @@ For tasks expected to run longer than ~2 minutes (implementation, deep review, m
 4. When the Pi run finishes—or triggers the idle/CPU stall detector—`agy-pi wait` exits immediately and prints a concise structured summary, waking Antigravity automatically with zero polling turns:
    - Exit `0`: completed cleanly.
    - Exit `1`: failed (inspect `error` / `resultPath`).
-   - Exit `124`: `stalled` alert (no JSONL events for `idleTimeoutSec` and no active child CPU; process is still alive and stdout already includes idle seconds, process-tree CPU summary, and the last 3 tools so you can decide immediately without extra `pi_status` calls).
+   - Exit `124`: `stalled` alert (no JSONL events for `idleTimeoutSec` and no active child CPU; process is still alive and stdout includes idle seconds, process-tree CPU summary, and the last 3 tools within the output budget so you can decide immediately without extra `pi_status` calls).
    - Exit `130`: cancelled.
 
 ## Sidecar UI Panel (Live Monitor & Roles Studio)

@@ -17,6 +17,8 @@ test('role policies preserve device shell access and reload overrides across reg
   assert(!computeEffectiveExcludeTools(a.get('accept_mobile')).includes('mcp__*'));
   assert.equal(a.get('review_routine').sessionMode,'persistent');
   assert.equal(a.get('review_deep').sessionMode,'persistent');
+  assert.equal(a.get('review_deep').softTimeoutSec,900);
+  assert.equal(a.get('review_deep').hardTimeoutSec,1800);
   assert.equal(a.get('review_routine').readOnly,true);
   assert.equal(a.get('review_routine').allowMcp,false);
   assert.equal(a.get('accept_mobile').allowMcp,true);
