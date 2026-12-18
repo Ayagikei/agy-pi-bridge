@@ -41,7 +41,7 @@ For tasks expected to run longer than ~2 minutes (implementation, deep review, m
 4. When the Pi run finishes—or triggers the idle/CPU stall detector—`agy-pi wait` exits immediately and prints a concise structured summary, waking Antigravity automatically with zero polling turns:
    - Exit `0`: completed cleanly.
    - Exit `1`: failed (inspect `error` / `resultPath`).
-   - Exit `124`: `stalled` alert (no JSONL events for `idleTimeoutSec` and no active child CPU; process is still alive and stdout includes idle seconds, process-tree CPU summary, and the last 3 tools within the output budget so you can decide immediately without extra `pi_status` calls).
+   - Exit `124`: `stalled` alert (no JSONL events for `idleTimeoutSec` and no active child CPU; process is still alive and stdout includes idle seconds, process-tree CPU summary, and the last 3 tools within the output budget so you can decide immediately without extra `pi_status` calls). For legitimately long remote (`ssh`) or silent commands, re-attach with `--no-stall-exit` to wait until completion or `hardTimeoutSec`.
    - Exit `130`: cancelled.
 
 ## Sidecar UI Panel (Live Monitor & Roles Studio)

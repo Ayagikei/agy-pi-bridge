@@ -114,6 +114,11 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   assert(!tlRes.isError);assert(!tlRes.content[0].text.includes('assistant'));
   const missingRes=await call('pi_result',{runId:'missing-run-id-mcp'});
   assert(missingRes.isError);assert.equal(missingRes.content[0].text,'Unknown run: missing-run-id-mcp');
+  const typoRunId=pers.structuredContent.runId.slice(0,30)+'9999999';
+  const typoResult=await call('pi_result',{runId:typoRunId});
+  assert(typoResult.isError);assert.match(typoResult.content[0].text,new RegExp(`Unknown run: ${typoRunId}.*did you mean: ${pers.structuredContent.runId}`));
+  const typoResume=await call('pi_run',{resumeRunId:typoRunId,prompt:'typo retry'});
+  assert(typoResume.isError);assert.match(typoResume.content[0].text,new RegExp(`Unknown resumeRunId: ${typoRunId}.*did you mean: ${pers.structuredContent.runId}`));
   // Large (>10KB) interrupted result.md stays strictly bounded in MCP pi_result full_excerpt while preserving report head
   const bigId='interrupted-big-1';
   mkdirSync(join(dir,'runs',bigId),{recursive:true});

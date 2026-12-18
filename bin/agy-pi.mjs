@@ -46,7 +46,7 @@ async function main(){
   const dir=getSharedStateDir(process.env,o['state-dir']),info=await readLiveBridgeInfo(process.env,dir);
   let manager;const local=()=>manager ??= new PiRunManager({stateDir:dir});
   const remote=(p,b)=>callSidecarBridge('/api/'+p,b,{info});
-  const get=async id=>{let r;if(info){try{r=(await remote('runs/'+encodeURIComponent(id))).run;}catch(e){if(e.status)throw e;}}r??=local().getRun(id);if(!r)throw Error(`Unknown run: ${id}`);return r;};
+  const get=async id=>{let r;if(info){try{r=(await remote('runs/'+encodeURIComponent(id))).run;}catch(e){if(e.status)throw e;}}r??=local().getRun(id);if(!r)throw Error(local().unknownRunMessage(id));return r;};
   if(cmd==='wait')return wait(ids,o,dir,info,get);
   if(cmd==='run'){
     const allowedMcpServers=o['allowed-mcp-servers']!==undefined?o['allowed-mcp-servers'].split(',').map(s=>s.trim()).filter(Boolean):undefined;

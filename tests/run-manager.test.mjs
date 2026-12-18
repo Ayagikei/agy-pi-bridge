@@ -13,7 +13,7 @@ function fixture(t,body,opts={}){
   t.after(async()=>{await m.shutdown();rmSync(dir,{recursive:true,force:true});});
   return {dir,m,start:p=>m.startRun({cwd:dir,prompt:'-inspect',role:'explore_fast',...p})};
 }
-async function until(f){const end=Date.now()+6000;while(Date.now()<end){if(await f())return;await sleep(20);}assert.fail('Condition did not become true');}
+async function until(f,timeoutMs=6000){const end=Date.now()+timeoutMs;while(Date.now()<end){if(await f())return;await sleep(20);}assert.fail('Condition did not become true');}
 test('argv, prompt and authoritative assistant text survive a provider fallback',async t=>{
   const {dir,m,start}=fixture(t,`const fs=require('fs');const path=require('path');const args=process.argv.slice(2);fs.appendFileSync('args',JSON.stringify(args)+'\\n');
     if(args.includes('missing')){console.error('Model not found');process.exit(1)}
@@ -259,6 +259,48 @@ test('watchdog treats external build/daemon commands as busy_child instead of fa
   await until(() => mDebounce.getRun(debRun.runId).health === 'stalled');
   assert.equal(stalledAtPoll, 5, `Expected stalled strictly on 5th poll (2nd consecutive empty after reset), saw poll #${stalledAtPoll}`);
   await mDebounce.cancelRun(debRun.runId);
+
+  // Remote ssh command with 0% local CPU gets bounded remoteGrace (busy_child) and still transitions to stalled once grace expires
+  const sshTree = async () => ({
+    alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 3,
+    activeChildren: [],
+    childrenArgs: [
+      'sh -c parent=$1; shift',
+      'ssh -o BatchMode=yes -o StrictHostKeyChecking=yes home-mini bash -s',
+      '(sleep)',
+    ],
+    externalBuildDaemons: [],
+  });
+  const { m: mSsh, start: startSsh } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'s1',toolName:'bash',args:{command:"ssh -o BatchMode=yes home-mini 'bash -s'"}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: sshTree, minBuildGraceSec: 0.55 });
+  const { run: sshRun } = startSsh({ role: 'accept_mobile', deviceSerial: 'emu-ssh', idleTimeoutSec: 0.08 });
+  await until(() => mSsh.getRun(sshRun.runId).health === 'busy_child', 3000);
+  assert.equal(mSsh.getRun(sshRun.runId).processTree?.remoteGrace, true);
+  await until(() => mSsh.getRun(sshRun.runId).health === 'stalled', 3000);
+  await mSsh.cancelRun(sshRun.runId);
+
+  // Non-remote command merely mentioning "ssh" as a search argument must NEVER enter busy_child or get remoteGrace
+  const rgSshTree = async () => ({
+    alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 1,
+    activeChildren: [],
+    childrenArgs: ['rg ssh src/'],
+    externalBuildDaemons: [],
+  });
+  const { m: mRg, start: startRg } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'rg1',toolName:'bash',args:{command:'rg ssh src/'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: rgSshTree, minBuildGraceSec: 20 });
+  const rgHealths = [];
+  let rgSawRemoteGrace = false;
+  mRg.on('change', r => {
+    if (r.health && rgHealths.at(-1) !== r.health) rgHealths.push(r.health);
+    if (r.processTree?.remoteGrace) rgSawRemoteGrace = true;
+  });
+  const { run: rgRun } = startRg({ role: 'implement_logic', idleTimeoutSec: 0.08 });
+  await until(() => mRg.getRun(rgRun.runId).health === 'stalled', 1500);
+  assert(!rgHealths.includes('busy_child'), `Expected rg ssh never to enter busy_child, saw: ${rgHealths.join(' -> ')}`);
+  assert.equal(rgSawRemoteGrace, false);
+  await mRg.cancelRun(rgRun.runId);
 });
 test('review_routine defaults to persistent sessions for resumeRunId while keeping read-only --no-mcp', async t => {
   const { dir, m } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
@@ -268,6 +310,16 @@ test('review_routine defaults to persistent sessions for resumeRunId while keepi
     console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: NEEDS_FIX sid='+sid}]}}));`);
   const r1 = await m.startRun({ role: 'review_routine', cwd: dir, prompt: 'initial review' }).completion;
   assert.equal(r1.status, 'completed');
+  // Typo'd UUID tail sharing the 8-char prefix surfaces a did-you-mean hint without silently resuming
+  const typoId = r1.runId.slice(0, 30) + 'deadbeef';
+  assert.throws(
+    () => m.validateRunParams({ resumeRunId: typoId, prompt: 'retry' }),
+    err => err.message.includes(`Unknown resumeRunId: ${typoId}`) && err.message.includes(`did you mean: ${r1.runId}`),
+  );
+  assert.throws(
+    () => m.validateRunParams({ resumeRunId: 'no-such-prefix-1234', prompt: 'retry' }),
+    err => err.message === 'Unknown resumeRunId: no-such-prefix-1234',
+  );
   assert.ok(r1.sessionId);
   assert.equal(r1.stderrTail, '');
   const argv1 = JSON.parse(readFileSync(join(dir, 'rev.log'), 'utf8').trim().split('\n')[0]);

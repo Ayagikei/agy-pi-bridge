@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JsonlLineSplitter, PiEventTracker } from '../lib/jsonl-stream.mjs';
-import { buildInterruptedResult, extractHighlights, formatMultiRunJson, formatMultiRunReport, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
+import { buildInterruptedResult, extractHighlights, formatMultiRunJson, formatMultiRunReport, formatRunStatusLine, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
 
 test('JSONL splits only LF, even across single-byte UTF-8 chunks',()=>{
   const values=[], parser=new JsonlLineSplitter(l=>values.push(JSON.parse(l)));
@@ -218,8 +218,21 @@ test('stalled and failed summaries include self-contained recent tools and proce
   });
   assert.match(stalled, /session=sess-9/);
   assert.match(stalled, /Idle: \d+s since last event/);
+  assert.match(stalled, /--no-stall-exit/);
   assert.match(stalled, /ProcessTree: alive=true, totalCpu=0\.0%, children=1/);
   assert.match(stalled, /Recent tools: read \(12ms\) -> bash \(450ms\) \[error\]/);
+
+  const sshStalledRun = {
+    runId: 'r-ssh-stall', role: 'accept_mobile', model: 'test/m', status: 'running', health: 'stalled',
+    startedAt: Date.now() - 400000, lastActivityAt: Date.now() - 365000,
+    resultPath: '/a/r.md', eventsPath: '/a/e.jsonl',
+    processTree: {
+      alive: true, totalCpu: 0, childCount: 5, activeChildren: [],
+      childrenArgs: ['sh -c parent=$1', '/bin/bash -c ssh home-mini', 'caffeinate -dimsu', 'ssh -o BatchMode=yes home-mini bash -s', '(sleep)'],
+    },
+  };
+  assert.match(formatRunSummaryText(sshStalledRun), /ProcessTree: alive=true, totalCpu=0\.0%, children=5, waiting=\[ssh\]/);
+  assert.match(formatRunStatusLine(sshStalledRun), /children=5 cpu=0\.0% \[ssh\]/);
 
   const failed=formatRunSummaryText({
     runId:'r-fail', role:'implement_logic', status:'failed', health:'ended',

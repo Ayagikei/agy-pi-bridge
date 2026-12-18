@@ -177,6 +177,11 @@ test('sidecar serves UI HTML, enforces token auth, supports Role CRUD, SSE and l
     assert.equal(missingRunRes.status, 404);
     assert.equal((await missingRunRes.json()).error, 'Unknown run: missing-run-id-xyz');
 
+    const typoSidecarId = started.run.runId.slice(0, 30) + '8888888';
+    const typoSidecarRes = await fetch(`${base}/api/runs/${typoSidecarId}`, { headers });
+    assert.equal(typoSidecarRes.status, 404);
+    assert.match((await typoSidecarRes.json()).error, new RegExp(`Unknown run: ${typoSidecarId}.*did you mean: ${started.run.runId}`));
+
     const stWithStorage = await (await fetch(`${base}/api/state`, { headers })).json();
     assert.equal(stWithStorage.storage.runCount, 1);
     assert(stWithStorage.storage.eventsBytes > 0);
