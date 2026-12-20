@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync, watch } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync, watch } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { callSidecarBridge, getSharedStateDir, readLiveBridgeInfo } from '../lib/bridge.mjs';
 import { PiRunManager, active, spawnDetachedRun, startAndWait, waitCommand } from '../lib/run-manager.mjs';
@@ -44,9 +44,37 @@ async function main(){
   const strings=['state-dir','mode','timeout','role','cwd','prompt','prompt-file','session-id','resume-run','device','model','thinking','reason','sync-wait-sec','provider','query','allowed-mcp-servers'];
   const {values:o,positionals:[cmd,...ids]}=parseArgs({allowPositionals:true,options:{...Object.fromEntries(strings.map(k=>[k,{type:'string'}])),json:{type:'boolean'},'stall-exit':{type:'boolean'},'no-stall-exit':{type:'boolean'},'allow-mcp':{type:'boolean'},'no-allow-mcp':{type:'boolean'}}});
   const dir=getSharedStateDir(process.env,o['state-dir']),info=await readLiveBridgeInfo(process.env,dir);
-  let manager;const local=()=>manager ??= new PiRunManager({stateDir:dir});
+  let manager, readManager;
+  const local=()=>manager ??= new PiRunManager({stateDir:dir});
+  const localRead=()=>readManager ??= new PiRunManager({stateDir:dir,readOnly:true,autoPrune:false});
+  const defaultDir=getSharedStateDir(process.env);
+  const appendStateDirHint=(id,base)=>{
+    if(o['state-dir'] && resolve(dir)!==resolve(defaultDir)){
+      const def=new PiRunManager({stateDir:defaultDir,readOnly:true,autoPrune:false});
+      if(/^[\w-]+$/.test(id) && existsSync(join(defaultDir,'runs',id,'meta.json'))) return `${base} (found in default --state-dir "${defaultDir}" instead of "${dir}")`;
+      const defSugs=def.suggestRunIds(id);
+      if(defSugs.length) return `${base} (not in "${dir}"; matching run in default --state-dir "${defaultDir}": ${defSugs.join(', ')})`;
+      if(!existsSync(join(dir,'runs')) && !existsSync(join(dir,'bridge.json'))){
+        return `${base} ("${dir}" has no Pi bridge state; default --state-dir is "${defaultDir}")`;
+      }
+    }
+    return base;
+  };
+  const missingRunMessage=id=>appendStateDirHint(id,localRead().unknownRunMessage(id));
   const remote=(p,b)=>callSidecarBridge('/api/'+p,b,{info});
-  const get=async id=>{let r;if(info){try{r=(await remote('runs/'+encodeURIComponent(id))).run;}catch(e){if(e.status)throw e;}}r??=local().getRun(id);if(!r)throw Error(local().unknownRunMessage(id));return r;};
+  const get=async id=>{
+    let r;
+    if(info){
+      try{r=(await remote('runs/'+encodeURIComponent(id))).run;}
+      catch(e){
+        if(e.status===404 && /^Unknown run:/.test(e.message)) throw Error(appendStateDirHint(id,e.message));
+        if(e.status)throw e;
+      }
+    }
+    r??=localRead().getRun(id);
+    if(!r)throw Error(missingRunMessage(id));
+    return r;
+  };
   if(cmd==='wait')return wait(ids,o,dir,info,get);
   if(cmd==='run'){
     const allowedMcpServers=o['allowed-mcp-servers']!==undefined?o['allowed-mcp-servers'].split(',').map(s=>s.trim()).filter(Boolean):undefined;
@@ -55,7 +83,7 @@ async function main(){
     const data=info?await remote('runs/start',p):await background(p,dir);
     console.log(o.json?JSON.stringify(data):formatRunSummaryText(data.run,{waitCmd:data.waitCommand}));return data.run.status==='failed'?1:0;
   }
-  if(cmd==='status'){const runs=ids.length?await Promise.all(ids.map(get)):info?(await remote('state')).runs:local().listRuns({limit:Infinity}).filter((r,i)=>i<30 || active(r));console.log(o.json?JSON.stringify({runs}):report(runs,false));return 0;}
+  if(cmd==='status'){const runs=ids.length?await Promise.all(ids.map(get)):info?(await remote('state')).runs:localRead().listRuns({limit:Infinity}).filter((r,i)=>i<30 || active(r));console.log(o.json?JSON.stringify({runs}):report(runs,false));return 0;}
   if(cmd==='cancel'){const r=info?(await remote('runs/cancel',{runId:ids[0],reason:o.reason})).run:await local().cancelRun(ids[0],o.reason);console.log(report([r],o.json));return 0;}
   if(cmd==='roles'){
     const op=ids[0] || 'list';if(!['models','list'].includes(op))throw Error('Expected roles list or roles models');
@@ -65,7 +93,7 @@ async function main(){
       const data=info?await remote('models'+(qs.toString()?'?'+qs.toString():'')):await listAvailableModels({provider:prov,query:q});
       console.log(o.json?JSON.stringify(data):formatModelListText(data,{provider:prov,query:q}));return 0;
     }
-    const data={roles:info?(await remote('state')).roles:local().roleRegistry.list()};
+    const data={roles:info?(await remote('state')).roles:localRead().roleRegistry.list()};
     console.log(o.json?JSON.stringify(data):data.roles.map(r=>`${r.id}: ${r.description}${r.model?` [${r.model}${r.thinking?`:${r.thinking}`:''}]`:''}`).join('\n'));return 0;
   }
   throw Error('Usage: agy-pi <wait|run|status|cancel|roles> [options]');

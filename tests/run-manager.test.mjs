@@ -310,11 +310,14 @@ test('review_routine defaults to persistent sessions for resumeRunId while keepi
     console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Verdict: NEEDS_FIX sid='+sid}]}}));`);
   const r1 = await m.startRun({ role: 'review_routine', cwd: dir, prompt: 'initial review' }).completion;
   assert.equal(r1.status, 'completed');
-  // Typo'd UUID tail sharing the 8-char prefix surfaces a did-you-mean hint without silently resuming
-  const typoId = r1.runId.slice(0, 30) + 'deadbeef';
+  // Typo'd UUID tail sharing the 8-char prefix surfaces an explicit char-level diff + did-you-mean hint without silently resuming
+  const flippedChar = r1.runId[30] === '4' ? '7' : '4';
+  const typoId = r1.runId.slice(0, 30) + flippedChar + r1.runId.slice(31);
   assert.throws(
     () => m.validateRunParams({ resumeRunId: typoId, prompt: 'retry' }),
-    err => err.message.includes(`Unknown resumeRunId: ${typoId}`) && err.message.includes(`did you mean: ${r1.runId}`),
+    err => err.message.includes(`Unknown resumeRunId: ${typoId}`)
+      && err.message.includes('diff at char 31:')
+      && err.message.includes(`did you mean: ${r1.runId}`),
   );
   assert.throws(
     () => m.validateRunParams({ resumeRunId: 'no-such-prefix-1234', prompt: 'retry' }),
@@ -680,4 +683,193 @@ test('allowMcp and allowedMcpServers enable read-only MCP while blocking node_re
   const argv4 = JSON.parse(readFileSync(join(dir, 'mcp-argv.log'), 'utf8').trim().split('\n')[4]);
   assert(!argv4.includes('--no-mcp'));
   assert.match(argv4[argv4.indexOf('--append-system-prompt') + 1], /firebase/);
+});
+test('mid-run quota error seamlessly falls back on persistent sessions while preserving session and progress; ephemeral mid-run does not replay', async t => {
+  const { dir, m } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
+    fs.appendFileSync('fb.log', JSON.stringify(args)+'\\n');
+    const model = args[args.indexOf('--model')+1];
+    const sid = args.includes('--session-id') ? args[args.indexOf('--session-id')+1] : null;
+    if (model === 'primary/quota-mid') {
+      console.log(JSON.stringify({type:'turn_start'}));
+      console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'t1',toolName:'read',args:{path:'a.js'}}));
+      console.log(JSON.stringify({type:'tool_execution_end',toolCallId:'t1',toolName:'read',durationMs:12,isError:false}));
+      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'The ChatGPT user has reached their Subscription Sharing usage limit.',content:[]}}));
+      process.exit(0);
+    }
+    if (model.startsWith('primary/quota-zero')) {
+      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'This model is no longer available for your account.',content:[]}}));
+      process.exit(0);
+    }
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Verdict: APPROVE via='+model+' sid='+sid}]}}));`);
+  m.roleRegistry.upsert({ id: 'review_deep', model: 'primary/quota-mid', fallbackModel: 'backup/model-b', sessionMode: 'persistent' });
+  const rMid = await m.startRun({ role: 'review_deep', cwd: dir, prompt: 'deep review diff' }).completion;
+  assert.equal(rMid.status, 'completed');
+  assert.equal(rMid.fallbackUsed, 'backup/model-b');
+  assert.equal(rMid.model, 'backup/model-b');
+  assert.equal(rMid.toolCount, 1, 'Expected carried-over toolCount from primary run');
+  assert.equal(rMid.turnCount, 2, 'Expected accumulated turnCount across fallback');
+  assert(rMid.timeline.some(ev => ev.type === 'bridge_fallback'));
+  const [a1, a2] = readFileSync(join(dir, 'fb.log'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.equal(a1[a1.indexOf('--session-id') + 1], a2[a2.indexOf('--session-id') + 1], 'Mid-run fallback must reuse the exact persistent sessionId');
+  assert.match(a2.at(-1), /Continue from the existing session context/);
+  assert(!a2.at(-1).includes('Subscription Sharing'), 'Mid-run fallback prompt must not interpolate raw upstream error text');
+  assert.match(readFileSync(rMid.resultPath, 'utf8'), /APPROVE via=backup\/model-b/);
+
+  // Turn-0 discontinued model on fresh persistent session rotates to a clean session and preserves original prompt
+  m.roleRegistry.upsert({ id: 'review_routine', model: 'primary/quota-zero', fallbackModel: 'backup/model-b', sessionMode: 'persistent' });
+  const rZero = await m.startRun({ role: 'review_routine', cwd: dir, prompt: 'initial prompt text' }).completion;
+  assert.equal(rZero.status, 'completed');
+  assert.equal(rZero.fallbackUsed, 'backup/model-b');
+  const allCalls = readFileSync(join(dir, 'fb.log'), 'utf8').trim().split('\n').map(JSON.parse);
+  const [z1, z2] = allCalls.slice(2, 4);
+  assert.notEqual(z1[z1.indexOf('--session-id') + 1], z2[z2.indexOf('--session-id') + 1], 'Turn-0 fresh persistent fallback should use a clean session');
+  assert.match(z2.at(-1), /initial prompt text/);
+
+  // Ephemeral session mid-run failure (toolCount > 0, no session) must NOT replay from scratch
+  m.roleRegistry.upsert({ id: 'explore_fast', model: 'primary/quota-mid', fallbackModel: 'backup/model-b', sessionMode: 'ephemeral' });
+  const rEph = await m.startRun({ role: 'explore_fast', cwd: dir, prompt: 'ephemeral scan' }).completion;
+  assert.equal(rEph.status, 'failed');
+  assert.equal(rEph.fallbackUsed, undefined);
+
+  // Same-model fallback target (including :thinking suffix differences) must not loop
+  m.roleRegistry.upsert({ id: 'review_deep', model: 'primary/quota-zero:high', fallbackModel: 'primary/quota-zero', sessionMode: 'persistent' });
+  const rSame = await m.startRun({ role: 'review_deep', cwd: dir, prompt: 'same model' }).completion;
+  assert.equal(rSame.status, 'failed');
+  assert.equal(rSame.fallbackUsed, undefined);
+
+  // Mid-run non-provider failure with unrelated stderr containing "429" or "Disk quota exceeded" must NOT trigger fallback
+  const { dir: dirNeg, m: mNeg } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
+    fs.appendFileSync('neg.log', JSON.stringify(args)+'\\n');
+    console.error('Previous tool saw HTTP 429 and Disk quota exceeded');
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'n1',toolName:'bash',args:{command:'echo hi'}}));
+    console.log(JSON.stringify({type:'tool_execution_end',toolCallId:'n1',toolName:'bash',durationMs:5,isError:false}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'Worker reached its execution limit',content:[]}}));
+    process.exit(1);`);
+  mNeg.roleRegistry.upsert({ id: 'implement_logic', model: 'primary/a', fallbackModel: 'backup/b', sessionMode: 'persistent' });
+  const rNeg = await mNeg.startRun({ role: 'implement_logic', cwd: dirNeg, prompt: 'do work' }).completion;
+  assert.equal(rNeg.status, 'failed');
+  assert.equal(rNeg.fallbackUsed, undefined);
+  assert.equal(readFileSync(join(dirNeg, 'neg.log'), 'utf8').trim().split('\n').length, 1);
+
+  // Mid-run fallback preserves missing-session warning on stderr (isResumed=true) and respects pending cancel.json
+  const { dir: dirWarn, m: mWarn } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
+    const model = args[args.indexOf('--model')+1];
+    const sid = args[args.indexOf('--session-id')+1];
+    if (model === 'primary/warn') {
+      console.log(JSON.stringify({type:'turn_start'}));
+      console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'w1',toolName:'read',args:{path:'a.js'}}));
+      console.log(JSON.stringify({type:'tool_execution_end',toolCallId:'w1',toolName:'read',durationMs:5,isError:false}));
+      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'The ChatGPT user has reached their Subscription Sharing usage limit.',content:[]}}));
+      process.exit(0);
+    }
+    console.error("Warning: No project session found with id '" + sid + "'; creating a new session with that id.");
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Verdict: PASS'}]}}));`);
+  mWarn.roleRegistry.upsert({ id: 'review_deep', model: 'primary/warn', fallbackModel: 'backup/warn', sessionMode: 'persistent' });
+  const rWarn = await mWarn.startRun({ role: 'review_deep', cwd: dirWarn, prompt: 'check warn' }).completion;
+  assert.equal(rWarn.status, 'completed');
+  assert.match(rWarn.stderrTail || '', /No project session found/, 'Mid-run fallback must keep missing-session warning visible');
+
+  // Pending cancel.json blocks fallback relaunch if primary exits right after cancel request is written
+  const { dir: dirCan, m: mCan } = fixture(t, `const fs=require('fs');const path=require('path');const args=process.argv.slice(2);
+    fs.appendFileSync('can.log', JSON.stringify(args)+'\\n');
+    const runsDir = path.join(process.cwd(), 'runs');
+    const runDir = fs.readdirSync(runsDir)[0];
+    fs.writeFileSync(path.join(runsDir, runDir, 'cancel.json'), JSON.stringify({reason:'External cancel before fallback'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'The ChatGPT user has reached their Subscription Sharing usage limit.',content:[]}}));
+    process.exit(0);`, { watchdogIntervalMs: 5000 });
+  mCan.roleRegistry.upsert({ id: 'review_deep', model: 'primary/can', fallbackModel: 'backup/can', sessionMode: 'persistent' });
+  const rCan = await mCan.startRun({ role: 'review_deep', cwd: dirCan, prompt: 'cancel race' }).completion;
+  assert.equal(rCan.status, 'cancelled');
+  assert.equal(rCan.fallbackUsed, undefined);
+  assert.equal(readFileSync(join(dirCan, 'can.log'), 'utf8').trim().split('\n').length, 1);
+});
+test('consecutive auto_retry_start triggers stalled, heals on thinking_delta, and ignores bare attempt number after progress', async t => {
+  // 1. Same run transitions healthy -> stalled (3 consecutive retries) -> healthy (thinking_delta) -> completed
+  const { m: mHeal, start: startHeal } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'an internal error occurred (1)',content:[]}}));
+    console.log(JSON.stringify({type:'auto_retry_start',attempt:1,maxAttempts:5,delayMs:60000,errorMessage:'an internal error occurred (1)'}));
+    setTimeout(()=>console.log(JSON.stringify({type:'auto_retry_start',attempt:2,maxAttempts:5,delayMs:60000,errorMessage:'an internal error occurred (2)'})), 40);
+    setTimeout(()=>console.log(JSON.stringify({type:'auto_retry_start',attempt:3,maxAttempts:5,delayMs:60000,errorMessage:'an internal error occurred (3)'})), 80);
+    setTimeout(()=>{
+      console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+      console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'thinking_delta',contentIndex:0,delta:'reasoning resumed'}}));
+    }, 320);
+    setTimeout(()=>{
+      console.log(JSON.stringify({type:'auto_retry_end',attempt:3,success:true}));
+      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Verdict: PASS'}]}}));
+      process.exit(0);
+    }, 650);
+  `);
+  const healHealths = [];
+  let stalledSnap = null;
+  let healedBeforeRetryEnd = false;
+  mHeal.on('change', r => {
+    if (r.health && healHealths.at(-1) !== r.health) healHealths.push(r.health);
+    if (r.health === 'stalled' && !stalledSnap) stalledSnap = structuredClone(r);
+    if (stalledSnap && r.health === 'healthy' && !(r.timeline || []).some(ev => ev.type === 'auto_retry_end')) {
+      healedBeforeRetryEnd = true;
+    }
+  });
+  const healed = await startHeal({ role: 'review_deep', idleTimeoutSec: 300 }).completion;
+  assert.equal(healed.status, 'completed');
+  assert.ok(stalledSnap, 'Expected run to enter stalled on 3rd consecutive retry');
+  assert.equal(healedBeforeRetryEnd, true, 'Expected thinking_delta to heal stalled -> healthy before auto_retry_end arrives');
+  assert.equal(stalledSnap.retrying, true);
+  assert.equal(stalledSnap.consecutiveRetries, 3);
+  assert.equal(stalledSnap.retryAttempt, 3);
+  assert.equal(stalledSnap.retryMaxAttempts, 5);
+  assert.match(stalledSnap.lastRetryError, /an internal error occurred \(3\)/);
+  assert.deepEqual(healHealths.slice(0, 3), ['healthy', 'stalled', 'healthy'], `Expected healthy -> stalled -> healthy healing, saw: ${healHealths.join(' -> ')}`);
+  assert.equal(healed.retrying, false);
+  assert.equal(healed.consecutiveRetries, 0);
+
+  // 2. Progress (text_delta) resets consecutiveRetries so a subsequent attempt:3 from Pi does NOT falsely trigger stalled
+  const { m: mSeq, start: startSeq } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'auto_retry_start',attempt:1,maxAttempts:5,delayMs:15000,errorMessage:'err 1'}));
+    setTimeout(()=>console.log(JSON.stringify({type:'auto_retry_start',attempt:2,maxAttempts:5,delayMs:15000,errorMessage:'err 2'})), 40);
+    setTimeout(()=>console.log(JSON.stringify({type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'real progress'}})), 80);
+    setTimeout(()=>console.log(JSON.stringify({type:'auto_retry_start',attempt:3,maxAttempts:5,delayMs:15000,errorMessage:'err 3'})), 120);
+    setTimeout(()=>{
+      console.log(JSON.stringify({type:'auto_retry_end',attempt:3,success:true}));
+      console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Verdict: PASS'}]}}));
+      process.exit(0);
+    }, 320);
+  `);
+  const seqHealths = [];
+  mSeq.on('change', r => { if (r.health && seqHealths.at(-1) !== r.health) seqHealths.push(r.health); });
+  const seqDone = await startSeq({ role: 'review_deep', idleTimeoutSec: 300 }).completion;
+  assert.equal(seqDone.status, 'completed');
+  assert(!seqHealths.includes('stalled'), `Bare Pi attempt:3 after real progress must not trigger stalled, saw: ${seqHealths.join(' -> ')}`);
+});
+test('readOnly PiRunManager reports orphaned runs as failed in memory without killing processes or mutating disk', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-ro-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const orphanDir = join(dir, 'runs', 'orphan-ro-1');
+  mkdirSync(orphanDir, { recursive: true });
+  const metaPath = join(orphanDir, 'meta.json');
+  const origMeta = JSON.stringify({
+    runId: 'orphan-ro-1', role: 'accept_mobile', status: 'running', health: 'healthy',
+    startedAt: Date.now() - 5000, ownerPid: 99999999, pid: process.pid, deviceSerial: 'emu-ro-1',
+    resultPath: join(orphanDir, 'result.md'),
+  });
+  writeFileSync(metaPath, origMeta);
+  const lockPath = join(dir, 'device-' + (await import('node:crypto')).createHash('sha256').update('emu-ro-1').digest('hex'));
+  writeFileSync(lockPath, JSON.stringify({ pid: 99999999, runId: 'orphan-ro-1' }));
+
+  let killCalled = false;
+  const ro = new PiRunManager({
+    stateDir: dir, readOnly: true, autoPrune: false,
+    killTree: async () => { killCalled = true; },
+  });
+  const snap = ro.getRun('orphan-ro-1');
+  assert.equal(snap.status, 'failed');
+  assert.equal(snap.error, 'Previous bridge process exited');
+  assert.equal(killCalled, false, 'readOnly getRun must never call killTree');
+  assert.equal(readFileSync(metaPath, 'utf8'), origMeta, 'readOnly getRun must not rewrite meta.json');
+  assert.equal(existsSync(join(orphanDir, 'result.md')), false, 'readOnly getRun must not write result.md');
+  assert.equal(existsSync(lockPath), true, 'readOnly getRun must not delete device lock');
 });

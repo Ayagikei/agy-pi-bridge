@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -177,4 +177,17 @@ test('bin/mcp-server.sh resolves Node >=22 under minimal/older PATH, prepends NO
   const [oldCode]=await once(pOld,'close');
   assert.equal(oldCode,127);
   assert.match(Buffer.concat(errOld).toString(),/older than Node\.js 22/);
+});
+test('CLI wait/status with wrong --state-dir does not pollute directory and points to default state dir',async t=>{
+  const {dir,env,cli}=fixture(t);
+  const wrongDir=join(dir,'wrong-repo-dir');
+  mkdirSync(wrongDir,{recursive:true});
+  const started=JSON.parse((await cli('run','--role','explore_fast','--cwd',dir,'--prompt','ok','--mode','sync','--sync-wait-sec','10')).stdout);
+  const res=await new Promise(ok=>{
+    const p=spawn(process.execPath,['bin/agy-pi.mjs','wait',started.run.runId,'--mode','all','--state-dir',wrongDir],{env:{...env,AGY_PI_BRIDGE_STATE_DIR:dir}});
+    let out='',err='';p.stdout.on('data',c=>out+=c);p.stderr.on('data',c=>err+=c);p.once('close',code=>ok({code,out,err}));
+  });
+  assert.equal(res.code,1);
+  assert.match(res.err,new RegExp(`Unknown run: ${started.run.runId}.*found in default --state-dir`));
+  assert.equal(existsSync(join(wrongDir,'runs')),false,'Read-only wait with wrong --state-dir must not create runs/ directory');
 });

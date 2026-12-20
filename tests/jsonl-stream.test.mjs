@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { JsonlLineSplitter, PiEventTracker } from '../lib/jsonl-stream.mjs';
+import { JsonlLineSplitter, PiEventTracker, detectProviderModelError } from '../lib/jsonl-stream.mjs';
 import { buildInterruptedResult, extractHighlights, formatMultiRunJson, formatMultiRunReport, formatRunStatusLine, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
 
 test('JSONL splits only LF, even across single-byte UTF-8 chunks',()=>{
@@ -233,6 +233,30 @@ test('stalled and failed summaries include self-contained recent tools and proce
   };
   assert.match(formatRunSummaryText(sshStalledRun), /ProcessTree: alive=true, totalCpu=0\.0%, children=5, waiting=\[ssh\]/);
   assert.match(formatRunStatusLine(sshStalledRun), /children=5 cpu=0\.0% \[ssh\]/);
+
+  // Provider/quota error matcher covers Subscription Sharing usage limit, discontinued models, and internal errors without matching normal exit errors
+  assert.equal(detectProviderModelError('The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.'), true);
+  assert.equal(detectProviderModelError('This model is no longer available for your account. Please switch to a different model.'), true);
+  assert.equal(detectProviderModelError('an internal error occurred (error ID: 5615b8e0714b4c89aef8d3ac0c467ef6)'), true);
+  assert.equal(detectProviderModelError('Pi exited: 1'), false);
+  assert.equal(detectProviderModelError('SyntaxError: Unexpected token'), false);
+  assert.equal(detectProviderModelError('Disk quota exceeded'), false);
+  assert.equal(detectProviderModelError('Failed to update quota configuration'), false);
+  assert.equal(detectProviderModelError('Worker reached its execution limit'), false);
+  assert.equal(detectProviderModelError('Extension initialization failed: Internal Server Error'), false);
+
+  // Retry-loop diagnostics surface clearly in both summary and status line
+  const retryRun = {
+    runId: 'r-retry', role: 'review_deep', model: 'provider/m', status: 'running', health: 'stalled',
+    startedAt: Date.now() - 120000, lastActivityAt: Date.now() - 115000,
+    retrying: true, consecutiveRetries: 3, retryAttempt: 3, retryMaxAttempts: 5,
+    retrySinceAt: Date.now() - 90000, lastRetryError: 'an internal error occurred (error ID: abc)',
+    resultPath: '/a/r.md', eventsPath: '/a/e.jsonl',
+  };
+  assert.match(formatRunStatusLine(retryRun), /retrying=3\/5: an internal error occurred/);
+  assert.match(formatRunSummaryText(retryRun), /Retrying: attempt 3\/5 \(\d+s\) — an internal error occurred/);
+  assert.match(formatRunSummaryText(retryRun), /Idle: \d+s since last progress/);
+  assert.match(formatRunSummaryText({ ...retryRun, status: 'failed', health: 'ended', retrying: false }), /Retries exhausted: attempt 3\/5/);
 
   const failed=formatRunSummaryText({
     runId:'r-fail', role:'implement_logic', status:'failed', health:'ended',
