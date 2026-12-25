@@ -186,7 +186,7 @@ Overrides are stored in `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profil
 
 ```bash
 # Zero-polling event wait (exit 0=done, 1=failed, 124=stalled alert, 130=cancelled)
-node bin/agy-pi.mjs wait <runId...> [--mode all|any] [--no-stall-exit]
+node bin/agy-pi.mjs wait <runId...> [--mode all|any] [--fail-fast] [--no-stall-exit]
 
 # Launch, inspect, or cancel from terminal
 node bin/agy-pi.mjs run --role review_routine --cwd /path/to/repo --prompt "Review git diff"

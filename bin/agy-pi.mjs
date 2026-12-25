@@ -32,17 +32,23 @@ async function wait(ids,options,dir,info,get){
   try {
     for(;;){
       dirty=false;const runs=await Promise.all(ids.map(get));
-      const failed=runs.some(r=>r.status==='failed' || r.status==='completed' && r.exitCode!==0), cancelled=runs.some(r=>r.status==='cancelled');
+      const failed=runs.some(r=>r.status==='failed' || (r.status==='completed' && r.exitCode!=null && r.exitCode!==0));
+      const cancelled=runs.some(r=>r.status==='cancelled');
       const stalled=!options['no-stall-exit'] && runs.some(r=>active(r) && r.health==='stalled');
       const done=options.mode==='any'?runs.some(r=>!active(r)):runs.every(r=>!active(r));
-      if(failed || cancelled || stalled || done || Date.now()>=deadline){console.log(report(runs,options.json));return failed?1:cancelled?130:stalled || !done?124:0;}
+      const failFast=Boolean(options['fail-fast']) && (failed || cancelled);
+      if(done || failFast || stalled || Date.now()>=deadline){
+        console.log(report(runs,options.json));
+        if(!done && !failFast) return 124;
+        return failed?1:cancelled?130:stalled?124:0;
+      }
       if(!dirty)await new Promise(ok=>{const timer=setTimeout(()=>wake(),Math.min(2000,deadline-Date.now()));wake=()=>{clearTimeout(timer);wake=null;ok();};});
     }
   }finally{abort.abort();for(const w of watchers)w.close();}
 }
 async function main(){
   const strings=['state-dir','mode','timeout','role','cwd','prompt','prompt-file','session-id','resume-run','device','model','thinking','reason','sync-wait-sec','provider','query','allowed-mcp-servers'];
-  const {values:o,positionals:[cmd,...ids]}=parseArgs({allowPositionals:true,options:{...Object.fromEntries(strings.map(k=>[k,{type:'string'}])),json:{type:'boolean'},'stall-exit':{type:'boolean'},'no-stall-exit':{type:'boolean'},'allow-mcp':{type:'boolean'},'no-allow-mcp':{type:'boolean'}}});
+  const {values:o,positionals:[cmd,...ids]}=parseArgs({allowPositionals:true,options:{...Object.fromEntries(strings.map(k=>[k,{type:'string'}])),json:{type:'boolean'},'stall-exit':{type:'boolean'},'no-stall-exit':{type:'boolean'},'fail-fast':{type:'boolean'},'allow-mcp':{type:'boolean'},'no-allow-mcp':{type:'boolean'}}});
   const dir=getSharedStateDir(process.env,o['state-dir']),info=await readLiveBridgeInfo(process.env,dir);
   let manager, readManager;
   const local=()=>manager ??= new PiRunManager({stateDir:dir});
@@ -51,11 +57,11 @@ async function main(){
   const appendStateDirHint=(id,base)=>{
     if(o['state-dir'] && resolve(dir)!==resolve(defaultDir)){
       const def=new PiRunManager({stateDir:defaultDir,readOnly:true,autoPrune:false});
-      if(/^[\w-]+$/.test(id) && existsSync(join(defaultDir,'runs',id,'meta.json'))) return `${base} (found in default --state-dir "${defaultDir}" instead of "${dir}")`;
+      if(/^[\w-]+$/.test(id) && existsSync(join(defaultDir,'runs',id,'meta.json'))) return `${base} (found in default --state-dir "${defaultDir}", not in passed --state-dir "${dir}")`;
       const defSugs=def.suggestRunIds(id);
-      if(defSugs.length) return `${base} (not in "${dir}"; matching run in default --state-dir "${defaultDir}": ${defSugs.join(', ')})`;
+      if(defSugs.length) return `${base} (not in passed --state-dir "${dir}"; matching run in default --state-dir "${defaultDir}": ${defSugs.join(', ')})`;
       if(!existsSync(join(dir,'runs')) && !existsSync(join(dir,'bridge.json'))){
-        return `${base} ("${dir}" has no Pi bridge state; default --state-dir is "${defaultDir}")`;
+        return `${base} (passed --state-dir "${dir}" has no Pi bridge state; default --state-dir is "${defaultDir}")`;
       }
     }
     return base;

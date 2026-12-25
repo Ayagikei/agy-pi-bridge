@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { JsonlLineSplitter } from '../lib/jsonl-stream.mjs';
+import { getSharedStateDir } from '../lib/bridge.mjs';
+import { waitCommand } from '../lib/run-manager.mjs';
 
 function fixture(t){
   const dir=mkdtempSync(join(tmpdir(),'pi-cli-')), bin=join(dir,'pi');t.after(()=>rmSync(dir,{recursive:true,force:true}));
@@ -25,6 +27,46 @@ test('wait returns stalled, cancelled, failed and any/all outcomes without cance
   }
   for(const [id,code] of [['s',124],['c',130],['f',1]])await assert.rejects(cli('wait',id),e=>e.code===code && JSON.parse(e.stdout).runs[0].runId===id);
   assert.equal(JSON.parse((await cli('status','s')).stdout).runs[0].status,'running');await cli('wait','busy','ok','--mode','any');await assert.rejects(cli('wait','busy','ok','--timeout','0'),e=>e.code===124);
+
+  // Deterministic --mode all wait: keeps blocking while healthy sibling is running even though 'f' already failed, then exits 1 once both are terminal
+  const dynDir = join(dir, 'runs', 'dyn-ok');
+  mkdirSync(dynDir, { recursive: true });
+  writeFileSync(join(dynDir, 'meta.json'), JSON.stringify({ runId: 'dyn-ok', ownerPid: process.pid, status: 'running', health: 'healthy' }));
+  const waitProc = spawn(process.execPath, ['bin/agy-pi.mjs', 'wait', 'dyn-ok', 'f', '--mode', 'all', '--state-dir', dir, '--json'], { env: process.env });
+  let waitOut = '', waitExited = false;
+  waitProc.stdout.on('data', c => { waitOut += c; });
+  const waitDone = once(waitProc, 'close').then(([code]) => { waitExited = true; return code; });
+  await new Promise(ok => setTimeout(ok, 260));
+  assert.equal(waitExited, false, '--mode all must keep waiting for healthy sibling after another run failed');
+  writeFileSync(join(dynDir, 'meta.json'), JSON.stringify({ runId: 'dyn-ok', ownerPid: process.pid, status: 'completed', health: 'ended', exitCode: 0 }));
+  assert.equal(await waitDone, 1);
+  const waitParsed = JSON.parse(waitOut);
+  assert.equal(waitParsed.runs.find(r => r.runId === 'dyn-ok')?.status, 'completed');
+  assert.equal(waitParsed.runs.find(r => r.runId === 'f')?.status, 'failed');
+
+  // --mode all with --fail-fast exits immediately on failed/cancelled sibling while 'busy' is still running (zero timing race)
+  await assert.rejects(cli('wait', 'busy', 'f', '--mode', 'all', '--fail-fast'), e => e.code === 1 && JSON.parse(e.stdout).runs.find(r => r.runId === 'busy')?.status === 'running');
+  await assert.rejects(cli('wait', 'busy', 'c', '--mode', 'all', '--fail-fast'), e => e.code === 130 && JSON.parse(e.stdout).runs.find(r => r.runId === 'busy')?.status === 'running');
+
+  // Full exit-code matrix across --mode all / --mode any / --fail-fast / --no-stall-exit / --timeout / exitCode handling
+  await assert.rejects(cli('wait', 'f', 's', '--mode', 'all'), e => e.code === 124);
+  await assert.rejects(cli('wait', 'f', 's', '--mode', 'all', '--fail-fast'), e => e.code === 1);
+  await assert.rejects(cli('wait', 'f', 'busy', '--mode', 'all', '--timeout', '0'), e => e.code === 124);
+  await assert.rejects(cli('wait', 'c', 'busy', '--mode', 'all', '--timeout', '0'), e => e.code === 124);
+  await assert.rejects(cli('wait', 'f', 'c', '--mode', 'all'), e => e.code === 1);
+  await assert.rejects(cli('wait', 'f', 'busy', '--mode', 'any'), e => e.code === 1);
+  await assert.rejects(cli('wait', 'f', 's', '--mode', 'any'), e => e.code === 1);
+  await assert.rejects(cli('wait', 'c', 's', '--mode', 'any'), e => e.code === 130);
+  await assert.rejects(cli('wait', 'ok', 's', '--mode', 'any'), e => e.code === 124);
+  assert.equal(JSON.parse((await cli('wait', 'ok', 's', '--mode', 'any', '--no-stall-exit')).stdout).runs.length, 2);
+
+  // Completed run with omitted/null exitCode returns 0; completed run with non-zero exitCode returns 1
+  for (const [id, extra] of [['ok-null', { exitCode: null }], ['ok-omit', {}], ['ok-rc2', { exitCode: 2 }]]) {
+    const p = join(dir, 'runs', id); mkdirSync(p, { recursive: true });
+    writeFileSync(join(p, 'meta.json'), JSON.stringify({ runId: id, ownerPid: process.pid, status: 'completed', health: 'ended', ...extra }));
+  }
+  await cli('wait', 'ok-null', 'ok-omit', '--mode', 'all');
+  await assert.rejects(cli('wait', 'ok-rc2', '--mode', 'all'), e => e.code === 1);
 
   // Multi-run text & json wait never clips trailing run headers or resultPaths under 6KB cap
   const cliText = (...args) => promisify(execFile)(process.execPath, ['bin/agy-pi.mjs', ...args, '--state-dir', dir], { env: process.env, timeout: 10000 });
@@ -188,6 +230,28 @@ test('CLI wait/status with wrong --state-dir does not pollute directory and poin
     let out='',err='';p.stdout.on('data',c=>out+=c);p.stderr.on('data',c=>err+=c);p.once('close',code=>ok({code,out,err}));
   });
   assert.equal(res.code,1);
-  assert.match(res.err,new RegExp(`Unknown run: ${started.run.runId}.*found in default --state-dir`));
+  assert.match(res.err,new RegExp(`Unknown run: ${started.run.runId}.*found in default --state-dir.*not in passed --state-dir`));
   assert.equal(existsSync(join(wrongDir,'runs')),false,'Read-only wait with wrong --state-dir must not create runs/ directory');
+
+  // waitCommand omits redundant --state-dir only when dir matches both canonical default and current env default
+  const prevEnvState = process.env.AGY_PI_BRIDGE_STATE_DIR;
+  const prevAppData = process.env.ANTIGRAVITY_APP_DATA_DIR;
+  try {
+    delete process.env.AGY_PI_BRIDGE_STATE_DIR;
+    delete process.env.ANTIGRAVITY_APP_DATA_DIR;
+    const defaultDir = getSharedStateDir({});
+    const defaultCmd = waitCommand(['r-def'], defaultDir);
+    assert(!defaultCmd.includes('--state-dir'), `Expected default waitCommand to omit --state-dir, got: ${defaultCmd}`);
+    assert(!waitCommand(['r-none']).includes('--state-dir'));
+    const customCmd = waitCommand(['r-cust'], dir);
+    assert(customCmd.includes(`--state-dir '${dir}'`), `Expected custom waitCommand to include --state-dir, got: ${customCmd}`);
+
+    // When env overrides default state dir, explicit canonical default dir MUST keep --state-dir
+    process.env.AGY_PI_BRIDGE_STATE_DIR = dir;
+    const envOverrideCmd = waitCommand(['r-env'], defaultDir);
+    assert(envOverrideCmd.includes(`--state-dir '${defaultDir}'`), `Expected --state-dir preserved under env override, got: ${envOverrideCmd}`);
+  } finally {
+    if (prevEnvState === undefined) delete process.env.AGY_PI_BRIDGE_STATE_DIR; else process.env.AGY_PI_BRIDGE_STATE_DIR = prevEnvState;
+    if (prevAppData === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR; else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAppData;
+  }
 });

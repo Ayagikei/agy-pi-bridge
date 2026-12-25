@@ -189,7 +189,7 @@ git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins
 
 ```bash
 # 零轮询等待任务完成（退出码：0=完成, 1=失败, 124=卡死告警, 130=已取消）
-node bin/agy-pi.mjs wait <runId...> [--mode all|any] [--no-stall-exit]
+node bin/agy-pi.mjs wait <runId...> [--mode all|any] [--fail-fast] [--no-stall-exit]
 
 # 终端直接派发、查看状态或取消
 node bin/agy-pi.mjs run --role review_routine --cwd /path/to/repo --prompt "审查当前 git diff"
