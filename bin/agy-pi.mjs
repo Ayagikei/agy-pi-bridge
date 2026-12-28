@@ -106,13 +106,17 @@ async function main(){
 }
 if(process.argv[2]==='--own-run' && process.send){
   process.once('message',async({params,stateDir,piBin})=>{
+    let m;
     try{
-      const m=new PiRunManager({stateDir,piBin});
+      m=new PiRunManager({stateDir,piBin});
+      await m.waitForReconciliations();
       const {run,completion}=m.startRun(params);
       process.send({data:{run,waitCommand:waitCommand([run.runId],stateDir)}});
       await completion;
+      await m.waitForReconciliations();
       process.exit(0);
     }catch(e){
+      if(m) await m.waitForReconciliations().catch(()=>{});
       process.send({error:e.message,status:e.status});
       process.exit(1);
     }

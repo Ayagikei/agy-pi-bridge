@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { PiRunManager, startAndWait, startBatch } from '../lib/run-manager.mjs';
+import { PiRunManager, spawnDetachedRun, startAndWait, startBatch, startBatchAsync } from '../lib/run-manager.mjs';
+import { isSharedDaemonCommand, killProcessTree } from '../lib/process-tree.mjs';
 import { pidAlive } from '../lib/bridge.mjs';
 
 function fixture(t,body,opts={}){
@@ -164,26 +165,92 @@ test('resumeRunId inherits role, cwd, sessionId, deviceSerial, model and rejects
   assert.throws(()=>m.startRun({resumeRunId:running.run.runId,prompt:'overlap'}),e=>e.status===409);
   await m.cancelRun(running.run.runId);
 });
-test('dead owner reconciliation kills orphaned child pid and clears stale device lock',async t=>{
+test('dead owner reconciliation kills orphaned child pid and holds reclaiming locks until teardown completes',async t=>{
   const {dir}=fixture(t,'');
   const killed=[];
   const { createHash } = await import('node:crypto');
   const lockPath=join(dir,'device-'+createHash('sha256').update('emu-dead').digest('hex'));
+  const sessLockPath=join(dir,'session-'+createHash('sha256').update('sess-orphan').digest('hex'));
   writeFileSync(lockPath,JSON.stringify({pid:2147483647,runId:'orphan-run'}));
+  writeFileSync(sessLockPath,JSON.stringify({pid:2147483647,runId:'orphan-run'}));
   mkdirSync(join(dir,'runs','orphan-run'),{recursive:true});
   writeFileSync(join(dir,'runs','orphan-run','meta.json'),JSON.stringify({runId:'orphan-run',status:'running',ownerPid:2147483647,pid:process.pid,deviceSerial:'emu-dead',sessionId:'sess-orphan',lastProgress:'60% — Mobile QA',partialText:'Checked step 3',startedAt:Date.now()-5000}));
-  const m2=new PiRunManager({stateDir:dir,killTree:async(pid)=>{killed.push(pid);}});
-  t.after(()=>m2.shutdown());
+  let finishKill;
+  const killGate=new Promise(r=>{ finishKill=r; });
+  const m2=new PiRunManager({stateDir:dir,killTree:async(pid,pgid,opts)=>{killed.push({pid,pgid,opts}); await killGate;}});
+  t.after(()=>{ finishKill?.(); return m2.shutdown(); });
   const dead=m2.getRun('orphan-run');
   assert.equal(dead.status,'failed');
-  assert.deepEqual(killed,[process.pid]);
-  assert.throws(()=>readFileSync(lockPath),{code:'ENOENT'});
+  assert.equal(killed.length,1);
+  assert.equal(killed[0].pid,process.pid);
+  assert.equal(killed[0].opts?.runId,'orphan-run');
+  assert.equal(killed[0].opts?.verifyPidOwner,true);
+  // Locks stay held under reclaiming token AND meta.json remains running on disk until killTree finishes
+  assert.match(JSON.parse(readFileSync(lockPath,'utf8')).runId,/^reclaiming:orphan-run:/);
+  assert.match(JSON.parse(readFileSync(sessLockPath,'utf8')).runId,/^reclaiming:orphan-run:/);
+  assert.equal(JSON.parse(readFileSync(join(dir,'runs','orphan-run','meta.json'),'utf8')).status,'running','meta.json must remain recoverable on disk until killTree completes');
+  assert.equal(m2.clearHistory(),0,'clearHistory must not delete a run whose on-disk meta.json is still reconciling');
+  assert.equal(existsSync(join(dir,'runs','orphan-run','meta.json')),true);
+  assert.throws(()=>m2.startRun({role:'accept_mobile',cwd:dir,prompt:'collide',deviceSerial:'emu-dead'}),e=>e.status===409);
+  assert.throws(()=>m2.startRun({role:'review_deep',cwd:dir,prompt:'collide',sessionId:'sess-orphan'}),e=>e.status===409);
+  finishKill();
+  await m2.waitForReconciliations();
+  assert.equal(existsSync(lockPath),false);
+  assert.equal(existsSync(sessLockPath),false);
+  assert.equal(JSON.parse(readFileSync(join(dir,'runs','orphan-run','meta.json'),'utf8')).status,'failed');
   const deadMd=readFileSync(join(dir,'runs','orphan-run','result.md'),'utf8');
   assert.match(deadMd,/# Run interrupted \(failed\): Previous bridge process exited/);
   assert.match(deadMd,/resumeRunId="orphan-run"/);
   assert.match(deadMd,/60% — Mobile QA/);
   assert.match(deadMd,/Checked step 3/);
   assert.match(dead.excerpt,/Previous bridge process exited/);
+
+  // Detached owner (--own-run) waits for interrupted reconciliation, kills dead run's tagged orphan, and acquires the lock cleanly
+  if (process.platform !== 'win32') {
+    const { spawn } = await import('node:child_process');
+    const dirDet = mkdtempSync(join(tmpdir(), 'pi-det-reconcile-'));
+    const piBinDet = join(dirDet, 'pi.cjs');
+    writeFileSync(piBinDet, '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:"recovered-ok"}]}}));\n', { mode: 0o755 });
+    const orphanTag = 'orphan-interrupted-1';
+    const taggedOrphan = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], {
+      detached: true, stdio: 'ignore', env: { ...process.env, AGY_PI_RUN_ID: orphanTag },
+    });
+    taggedOrphan.unref();
+    t.after(() => {
+      try { process.kill(taggedOrphan.pid, 'SIGKILL'); } catch {}
+      rmSync(dirDet, { recursive: true, force: true });
+    });
+    const detSessLock = join(dirDet, 'session-' + createHash('sha256').update('sess-interrupted').digest('hex'));
+    // Simulate a previous reclaimer that was killed mid-way (dead PID on reclaiming token + meta still running)
+    writeFileSync(detSessLock, JSON.stringify({ pid: 2147483647, runId: `reclaiming:${orphanTag}:dead-prev` }));
+    mkdirSync(join(dirDet, 'runs', orphanTag), { recursive: true });
+    writeFileSync(join(dirDet, 'runs', orphanTag, 'meta.json'), JSON.stringify({
+      runId: orphanTag, status: 'running', ownerPid: 2147483647, pid: taggedOrphan.pid,
+      sessionId: 'sess-interrupted', startedAt: Date.now() - 5000,
+    }));
+    await sleep(60);
+    assert.equal(pidAlive(taggedOrphan.pid), true);
+    const started = await spawnDetachedRun(
+      { role: 'review_deep', cwd: dirDet, sessionId: 'sess-interrupted', prompt: 'run after dead reclaimer' },
+      { stateDir: dirDet, piBin: piBinDet },
+    );
+    assert.equal(pidAlive(taggedOrphan.pid), false, 'Detached owner must finish pending reconciliation and kill tagged orphan before starting');
+    const watchMgr = new PiRunManager({ stateDir: dirDet, readOnly: true, autoPrune: false });
+    const doneRun = await watchMgr.waitForRun(started.run.runId, 5000);
+    assert.equal(doneRun.status, 'completed');
+    assert.equal(JSON.parse(readFileSync(join(dirDet, 'runs', orphanTag, 'meta.json'), 'utf8')).status, 'failed');
+  }
+
+  // verifyPidOwner protects an unrelated live process (simulating OS PID reuse) from dead-owner killProcessTree
+  if (process.platform !== 'win32') {
+    const { spawn } = await import('node:child_process');
+    const unrelated = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], { detached: true, stdio: 'ignore' });
+    unrelated.unref();
+    t.after(() => { try { process.kill(unrelated.pid, 'SIGKILL'); } catch {} });
+    await sleep(60);
+    await killProcessTree(unrelated.pid, unrelated.pid, { graceMs: 80, runId: 'dead-run-reused-pid', verifyPidOwner: true });
+    assert.equal(pidAlive(unrelated.pid), true, 'verifyPidOwner must NOT kill an untagged live process whose PID was reused');
+  }
 
   // Existing non-empty result.md must never be overwritten, and malformed timeline/partialText must not crash startup
   mkdirSync(join(dir,'runs','orphan-keep'),{recursive:true});
@@ -853,12 +920,15 @@ test('readOnly PiRunManager reports orphaned runs as failed in memory without ki
   const metaPath = join(orphanDir, 'meta.json');
   const origMeta = JSON.stringify({
     runId: 'orphan-ro-1', role: 'accept_mobile', status: 'running', health: 'healthy',
-    startedAt: Date.now() - 5000, ownerPid: 99999999, pid: process.pid, deviceSerial: 'emu-ro-1',
+    startedAt: Date.now() - 5000, ownerPid: 99999999, pid: process.pid, deviceSerial: 'emu-ro-1', sessionId: 'sess-ro-1',
     resultPath: join(orphanDir, 'result.md'),
   });
   writeFileSync(metaPath, origMeta);
-  const lockPath = join(dir, 'device-' + (await import('node:crypto')).createHash('sha256').update('emu-ro-1').digest('hex'));
+  const { createHash } = await import('node:crypto');
+  const lockPath = join(dir, 'device-' + createHash('sha256').update('emu-ro-1').digest('hex'));
+  const sessLockPath = join(dir, 'session-' + createHash('sha256').update('sess-ro-1').digest('hex'));
   writeFileSync(lockPath, JSON.stringify({ pid: 99999999, runId: 'orphan-ro-1' }));
+  writeFileSync(sessLockPath, JSON.stringify({ pid: 99999999, runId: 'orphan-ro-1' }));
 
   let killCalled = false;
   const ro = new PiRunManager({
@@ -872,4 +942,460 @@ test('readOnly PiRunManager reports orphaned runs as failed in memory without ki
   assert.equal(readFileSync(metaPath, 'utf8'), origMeta, 'readOnly getRun must not rewrite meta.json');
   assert.equal(existsSync(join(orphanDir, 'result.md')), false, 'readOnly getRun must not write result.md');
   assert.equal(existsSync(lockPath), true, 'readOnly getRun must not delete device lock');
+  assert.equal(existsSync(sessLockPath), true, 'readOnly getRun must not delete session lock');
+});
+test('hard timeout, cancel, and cancel.json race reclaim true reparented orphans while sparing daemon subtrees, daemon-named prompts, argv-only bystanders, Windows roots, and completed runs', { skip: process.platform === 'win32' }, async t => {
+  const { execFileSync, spawn } = await import('node:child_process');
+  const readPsIds = pid => {
+    const out = execFileSync('ps', ['-o', 'ppid=,pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+    const [ppid, pgid] = out.split(/\s+/).map(Number);
+    return { ppid, pgid };
+  };
+  const extraCleanupPids = new Set();
+  const trackPid = p => { if (Number.isInteger(p) && p > 1) extraCleanupPids.add(p); };
+  const cleanupPidLog = logPath => {
+    try {
+      for (const line of readFileSync(logPath, 'utf8').split('\n')) {
+        const p = Number(line.trim());
+        if (Number.isInteger(p) && p > 1) { try { process.kill(p, 'SIGKILL'); } catch {} }
+      }
+    } catch {}
+  };
+  t.after(() => {
+    for (const p of extraCleanupPids) { try { process.kill(p, 'SIGKILL'); } catch {} }
+  });
+
+  // Verify shared daemon matcher distinguishes real daemons (including spaced Android Studio JBR paths) from prompts/commands mentioning them
+  assert.equal(isSharedDaemonCommand('/Library/Java/bin/java -Xmx4g -cp ' + 'x'.repeat(280) + ' org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10'), true);
+  assert.equal(isSharedDaemonCommand('/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java -Xmx4g -cp ' + 'x'.repeat(260) + ' org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10'), true);
+  assert.equal(isSharedDaemonCommand('/Applications/Android Studio Preview.app/Contents/jbr/Contents/Home/bin/java -Xmx2g org.jetbrains.kotlin.daemon.KotlinCompileDaemon'), true);
+  assert.equal(isSharedDaemonCommand('/Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java -version'), false);
+  assert.equal(isSharedDaemonCommand('/opt/homebrew/bin/adb -L tcp:5037 fork-server server'), true);
+  assert.equal(isSharedDaemonCommand('/Applications/Xcode 16.app/Contents/Developer/Applications/Simulator.app/Contents/MacOS/Simulator'), true);
+  assert.equal(isSharedDaemonCommand('/usr/local/bin/node /opt/pi -p -- "Inspect /Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java GradleDaemon, CoreSimulatorService, Simulator.app/Contents/MacOS/Simulator and adb fork-server"'), false);
+  assert.equal(isSharedDaemonCommand('/usr/local/bin/rg foo/java GradleDaemon'), false);
+  assert.equal(isSharedDaemonCommand('/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild -scheme App'), false);
+
+  // 1. Hard timeout: true reparented orphan + Xcode.app xcodebuild reclaimed;
+  //    spaced-path Android Studio JBR >300-char java GradleDaemon (detached + child worker inheriting AGY_PI_RUN_ID + same-PGID) & argv-only bystander spared;
+  //    Pi root whose prompt mentions GradleDaemon & CoreSimulatorService is STILL terminated!
+  const { dir, m } = fixture(t, `
+    const fs = require('fs');
+    const path = require('path');
+    const { spawn, execFileSync } = require('child_process');
+    if (!process.env.AGY_PI_RUN_ID) { console.error('MISSING_RUN_TAG'); process.exit(2); }
+    const logPid = p => fs.appendFileSync('pids.log', String(p) + '\\n');
+    const javaBin = path.join(process.cwd(), 'Android Studio.app', 'Contents', 'jbr', 'Contents', 'Home', 'bin', 'java');
+    const spawnReparented = (bin, codeStr, extraArgs) => {
+      const helper = 'const { spawn } = require("child_process"); const [bin, codeStr, argsJson] = process.argv.slice(1); const w = spawn(bin, ["-e", codeStr, "--", ...JSON.parse(argsJson)], { detached: true, stdio: "ignore" }); w.unref(); process.stdout.write(String(w.pid));';
+      const p = Number(execFileSync(process.execPath, ['-e', helper, bin, codeStr, JSON.stringify(extraArgs)], { encoding: 'utf8' }).trim());
+      logPid(p);
+      return p;
+    };
+    const longClasspath = '-cp ' + 'x'.repeat(280) + ' org.gradle.launcher.daemon.bootstrap.GradleDaemon';
+    const orphanWorkerPid = spawnReparented(process.execPath, 'setInterval(()=>{}, 1000)', ['detached-build-worker']);
+    const fakeXcodebuildPid = spawnReparented(process.execPath, 'setInterval(()=>{}, 1000)', ['/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild', '-scheme', 'App']);
+    // Detached GradleDaemon (launched via spaced Android Studio JBR path) spawns its own plain worker (no GradleDaemon in worker args, inherits AGY_PI_RUN_ID)
+    const daemonCode = 'const fs=require("fs"); const { spawn }=require("child_process"); const w=spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)", "--", "plain-gradle-worker"], { detached: false, stdio: "ignore" }); w.unref(); fs.appendFileSync("pids.log", w.pid + String.fromCharCode(10)); fs.writeFileSync("daemon-worker.pid", String(w.pid)); setInterval(()=>{}, 1000);';
+    const detachedGradlePid = spawnReparented(javaBin, daemonCode, [longClasspath]);
+    // Same-PGID shared GradleDaemon tests that killProcessTree guards -pgid when a shared daemon shares the group
+    const samePgidGradle = spawn(javaBin, ['-e', 'setInterval(()=>{}, 1000)', '--', longClasspath], { detached: false, stdio: 'ignore' });
+    samePgidGradle.unref();
+    logPid(samePgidGradle.pid);
+    fs.writeFileSync('pids.json', JSON.stringify({
+      piPid: process.pid, orphanWorkerPid, fakeXcodebuildPid, detachedGradlePid,
+      samePgidGradlePid: samePgidGradle.pid, tag: process.env.AGY_PI_RUN_ID,
+    }));
+    console.log(JSON.stringify({ type: 'turn_start' }));
+    setInterval(() => {}, 1000);
+  `);
+  const jbrBinDir = join(dir, 'Android Studio.app', 'Contents', 'jbr', 'Contents', 'Home', 'bin');
+  mkdirSync(jbrBinDir, { recursive: true });
+  symlinkSync(process.execPath, join(jbrBinDir, 'java'));
+  t.after(() => cleanupPidLog(join(dir, 'pids.log')));
+  const daemonPrompt = 'Inspect GradleDaemon, KotlinCompileDaemon, CoreSimulatorService, Simulator.app/Contents/MacOS/Simulator, and adb fork-server memory usage';
+  const { run, completion } = m.startRun({ role: 'implement_hard', cwd: dir, prompt: daemonPrompt, hardTimeoutSec: 2.0 });
+  await until(() => existsSync(join(dir, 'pids.json')) && existsSync(join(dir, 'daemon-worker.pid')));
+  const pids = JSON.parse(readFileSync(join(dir, 'pids.json'), 'utf8'));
+  const daemonWorkerPid = Number(readFileSync(join(dir, 'daemon-worker.pid'), 'utf8').trim());
+  for (const p of [pids.orphanWorkerPid, pids.fakeXcodebuildPid, pids.detachedGradlePid, daemonWorkerPid, pids.samePgidGradlePid]) trackPid(p);
+  assert.equal(pids.tag, run.runId);
+  // Spawn an unrelated bystander passing literal AGY_PI_RUN_ID=<runId> ONLY in CLI args (not env)
+  const bystander = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)', '--', `AGY_PI_RUN_ID=${run.runId}`], { detached: true, stdio: 'ignore' });
+  bystander.unref();
+  trackPid(bystander.pid);
+  await sleep(100);
+  for (const [name, p] of [
+    ['orphanWorkerPid', pids.orphanWorkerPid],
+    ['fakeXcodebuildPid', pids.fakeXcodebuildPid],
+    ['detachedGradlePid', pids.detachedGradlePid],
+    ['daemonWorkerPid', daemonWorkerPid],
+    ['samePgidGradlePid', pids.samePgidGradlePid],
+    ['bystander', bystander.pid],
+  ]) {
+    assert.equal(pidAlive(p), true, `${name} must be alive before hard timeout`);
+  }
+  const orphanPs = readPsIds(pids.orphanWorkerPid);
+  assert.notEqual(orphanPs.ppid, pids.piPid, 'orphanWorker must be reparented away from Pi');
+  assert.notEqual(orphanPs.pgid, pids.piPid, 'orphanWorker must be in its own PGID');
+  const samePgidPs = readPsIds(pids.samePgidGradlePid);
+  assert.equal(samePgidPs.pgid, pids.piPid, 'samePgidGradle must share Pi PGID to exercise -pgid daemon guard');
+
+  const final = await completion;
+  assert.equal(final.status, 'failed');
+  assert.equal(final.error, 'Hard timeout exceeded');
+  assert.equal(pidAlive(pids.piPid), false, 'Pi root whose prompt mentions GradleDaemon must still be terminated on hard timeout');
+  await until(() => !pidAlive(pids.orphanWorkerPid) && !pidAlive(pids.fakeXcodebuildPid), 4000);
+  assert.equal(pidAlive(pids.orphanWorkerPid), false, 'Truly reparented detached worker must be reclaimed via AGY_PI_RUN_ID');
+  assert.equal(pidAlive(pids.fakeXcodebuildPid), false, 'Xcode.app/xcodebuild worker must be reclaimed (not exempted as shared daemon)');
+  assert.equal(pidAlive(pids.detachedGradlePid), true, 'Detached >300-char java GradleDaemon must be spared');
+  assert.equal(pidAlive(daemonWorkerPid), true, 'Child worker spawned by GradleDaemon must be spared even when inheriting AGY_PI_RUN_ID');
+  assert.equal(pidAlive(pids.samePgidGradlePid), true, 'Same-PGID >300-char java GradleDaemon must be spared by -pgid guard');
+  assert.equal(pidAlive(bystander.pid), true, 'Argv-only bystander without AGY_PI_RUN_ID env must NEVER be killed');
+
+  // 2. cancelRun terminates Pi with daemon-named prompt AND reclaims truly reparented orphan
+  const { dir: dirCan, m: mCan } = fixture(t, `
+    const fs = require('fs');
+    const { execFileSync } = require('child_process');
+    const code = 'const { spawn } = require("child_process"); const w = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)", "--", "cancel-orphan"], { detached: true, stdio: "ignore" }); w.unref(); process.stdout.write(String(w.pid));';
+    const orphanPid = Number(execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' }).trim());
+    fs.appendFileSync('cancel.log', orphanPid + '\\n');
+    fs.writeFileSync('cancel-pid.txt', String(orphanPid));
+    console.log(JSON.stringify({ type: 'turn_start' }));
+    setInterval(() => {}, 1000);
+  `);
+  t.after(() => cleanupPidLog(join(dirCan, 'cancel.log')));
+  const canJob = mCan.startRun({ role: 'implement_hard', cwd: dirCan, prompt: daemonPrompt });
+  await until(() => existsSync(join(dirCan, 'cancel-pid.txt')));
+  const canOrphanPid = Number(readFileSync(join(dirCan, 'cancel-pid.txt'), 'utf8').trim());
+  trackPid(canOrphanPid);
+  assert.equal(pidAlive(canOrphanPid), true);
+  const canFinal = await mCan.cancelRun(canJob.run.runId, 'User cancelled');
+  assert.equal(canFinal.status, 'cancelled');
+  await until(() => !pidAlive(canOrphanPid), 3000);
+  assert.equal(pidAlive(canOrphanPid), false, 'cancelRun must reclaim detached reparented orphan');
+
+  // 3. #closed() direct cancel.json compensation path deterministically invokes killTree(0, 0, { verifyPidOwner: true }) and sweeps detached orphan
+  const raceKillCalls = [];
+  const { dir: dirRace, m: mRace } = fixture(t, `
+    const fs = require('fs');
+    const { execFileSync } = require('child_process');
+    const code = 'const { spawn } = require("child_process"); const w = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)", "--", "race-orphan"], { detached: true, stdio: "ignore" }); w.unref(); process.stdout.write(String(w.pid));';
+    const orphanPid = Number(execFileSync(process.execPath, ['-e', code], { encoding: 'utf8' }).trim());
+    fs.appendFileSync('race.log', orphanPid + '\\n');
+    fs.writeFileSync('race-pid.txt', String(orphanPid));
+    const iv = setInterval(() => {
+      if (fs.existsSync('go-exit')) { clearInterval(iv); process.exit(0); }
+    }, 20);
+  `, {
+    watchdogIntervalMs: 5000,
+    killTree: async (pid, pgid, opts) => {
+      raceKillCalls.push({ pid, pgid, opts });
+      return killProcessTree(pid, pgid, opts);
+    },
+  });
+  t.after(() => cleanupPidLog(join(dirRace, 'race.log')));
+  const raceJob = mRace.startRun({ role: 'implement_hard', cwd: dirRace, prompt: 'race bg' });
+  await until(() => existsSync(join(dirRace, 'race-pid.txt')));
+  const raceOrphanPid = Number(readFileSync(join(dirRace, 'race-pid.txt'), 'utf8').trim());
+  trackPid(raceOrphanPid);
+  // Close fs.watch so cancel.json is guaranteed to be handled by #closed() rather than cancelWatcher
+  mRace.jobs.get(raceJob.run.runId)?.cancelWatcher?.close();
+  writeFileSync(join(dirRace, 'runs', raceJob.run.runId, 'cancel.json'), JSON.stringify({ reason: 'Late cancel.json on exit' }));
+  writeFileSync(join(dirRace, 'go-exit'), '1');
+  const raceFinal = await raceJob.completion;
+  assert.equal(raceFinal.status, 'cancelled');
+  assert.equal(raceKillCalls.length, 1);
+  assert.equal(raceKillCalls[0].pid, 0);
+  assert.equal(raceKillCalls[0].pgid, 0);
+  assert.equal(raceKillCalls[0].opts?.runId, raceJob.run.runId);
+  assert.equal(raceKillCalls[0].opts?.verifyPidOwner, true);
+  await until(() => !pidAlive(raceOrphanPid), 3000);
+  assert.equal(pidAlive(raceOrphanPid), false, 'Direct cancel.json path in #closed() must reclaim detached orphan');
+
+  // 4. Windows code path terminates directly-owned root PID and spares unverified historical PIDs
+  const winOwn = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], { detached: true, stdio: 'ignore' });
+  winOwn.unref();
+  trackPid(winOwn.pid);
+  const winHistoric = spawn(process.execPath, ['-e', 'setInterval(()=>{}, 1000)'], { detached: true, stdio: 'ignore' });
+  winHistoric.unref();
+  trackPid(winHistoric.pid);
+  await sleep(60);
+  await killProcessTree(winOwn.pid, winOwn.pid, { graceMs: 120, platform: 'win32' });
+  await until(() => !pidAlive(winOwn.pid), 2000);
+  assert.equal(pidAlive(winOwn.pid), false, 'Windows path must terminate directly-owned Pi root PID');
+  await killProcessTree(winHistoric.pid, winHistoric.pid, { graceMs: 80, verifyPidOwner: true, platform: 'win32' });
+  assert.equal(pidAlive(winHistoric.pid), true, 'Windows path must not kill unverified historical PID');
+
+  // 5. Snapshot failure fault injection: if the pre-SIGKILL (or initial) process topology snapshot fails,
+  //    killProcessTree must NOT widen targets via env scan to kill a shared daemon's plain worker, while still terminating verified/owned targets.
+  const faultTag = 'fault-snap-run-' + Date.now();
+  const faultWorkerFile = join(dir, 'fault-daemon-worker.pid');
+  const faultDaemon = spawn(join(jbrBinDir, 'java'), [
+    '-e',
+    `const fs=require('fs'),{spawn}=require('child_process');const w=spawn(process.execPath,['-e','setInterval(()=>{},1000)','--','fault-plain-worker'],{stdio:'ignore'});w.unref();fs.writeFileSync(${JSON.stringify(faultWorkerFile)},String(w.pid));setInterval(()=>{},1000);`,
+    '--',
+    'org.gradle.launcher.daemon.bootstrap.GradleDaemon',
+  ], { detached: true, stdio: 'ignore', env: { ...process.env, AGY_PI_RUN_ID: faultTag } });
+  faultDaemon.unref();
+  trackPid(faultDaemon.pid);
+  const stubbornOrphan = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{});setInterval(()=>{},1000)', '--', 'stubborn-orphan'], {
+    detached: true, stdio: 'ignore', env: { ...process.env, AGY_PI_RUN_ID: faultTag },
+  });
+  stubbornOrphan.unref();
+  trackPid(stubbornOrphan.pid);
+  await until(() => existsSync(faultWorkerFile));
+  const faultDaemonWorkerPid = Number(readFileSync(faultWorkerFile, 'utf8').trim());
+  trackPid(faultDaemonWorkerPid);
+  await sleep(80);
+  assert.equal(pidAlive(faultDaemon.pid), true);
+  assert.equal(pidAlive(faultDaemonWorkerPid), true);
+  assert.equal(pidAlive(stubbornOrphan.pid), true);
+  // Pass 1 succeeds (sparing daemon + worker, targeting stubbornOrphan), Pass 2 (pre-SIGKILL) fails!
+  let snapCalls = 0;
+  await killProcessTree(0, 0, {
+    graceMs: 120,
+    runId: faultTag,
+    _snapshotProcesses: (p, defaultSnap) => {
+      snapCalls++;
+      if (snapCalls === 1) return defaultSnap(p);
+      return Promise.resolve({ tree: [], all: [], children: new Map(), ok: false });
+    },
+  });
+  assert.equal(snapCalls, 2);
+  await until(() => !pidAlive(stubbornOrphan.pid), 2000);
+  assert.equal(pidAlive(stubbornOrphan.pid), false, 'Previously verified SIGTERM-ignoring orphan must still receive SIGKILL even if second snapshot fails');
+  assert.equal(pidAlive(faultDaemon.pid), true, 'GradleDaemon must survive when second snapshot fails');
+  assert.equal(pidAlive(faultDaemonWorkerPid), true, 'Plain worker under GradleDaemon must NOT be added to SIGKILL targets when second snapshot fails');
+
+  // If even the FIRST snapshot fails, directly-owned root PID is still killed while tagged daemon worker is untouched
+  const ownRootFailSnap = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {
+    detached: true, stdio: 'ignore', env: { ...process.env, AGY_PI_RUN_ID: faultTag },
+  });
+  ownRootFailSnap.unref();
+  trackPid(ownRootFailSnap.pid);
+  await sleep(60);
+  await killProcessTree(ownRootFailSnap.pid, ownRootFailSnap.pid, {
+    graceMs: 120,
+    runId: faultTag,
+    _snapshotProcesses: () => Promise.resolve({ tree: [], all: [], children: new Map(), ok: false }),
+  });
+  await until(() => !pidAlive(ownRootFailSnap.pid), 2000);
+  assert.equal(pidAlive(ownRootFailSnap.pid), false, 'Directly-owned root PID must still be killed when snapshot fails');
+  assert.equal(pidAlive(faultDaemonWorkerPid), true, 'Tagged worker under GradleDaemon must NOT be killed when first snapshot fails');
+
+  // 6. Normal completed run must NEVER invoke killTree
+  let killCalls = 0;
+  const { dir: dirOk, m: mOk } = fixture(t, `
+    console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done cleanly' }] } }));
+  `, { killTree: async () => { killCalls++; } });
+  const okFinal = await mOk.startRun({ role: 'implement_hard', cwd: dirOk, prompt: 'clean run' }).completion;
+  assert.equal(okFinal.status, 'completed');
+  assert.equal(killCalls, 0, 'Normal completed run must not call killTree');
+});
+test('sessionId mutex enforces atomic cross-process locking, rollback, guard safety, corrupt fail-closed, fallback rotation, and batch pre-checks', async t => {
+  const { createHash } = await import('node:crypto');
+  const { spawn } = await import('node:child_process');
+  const { dir, m } = fixture(t, `
+    const args = process.argv.slice(2);
+    const prompt = args.at(-1) || '';
+    console.log(JSON.stringify({ type: 'turn_start' }));
+    if (prompt.includes('hold-open')) {
+      setInterval(() => {}, 1000);
+    } else {
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Verdict: PASS' }] } }));
+      process.exit(0);
+    }
+  `, { lockGuardTimeoutMs: 150 });
+  const r1 = await m.startRun({ role: 'review_deep', cwd: dir, prompt: 'initial pass' }).completion;
+  assert.equal(r1.status, 'completed');
+  assert.ok(r1.sessionId);
+
+  // Start an active resumed run holding r1.sessionId
+  const activeResume = m.startRun({ resumeRunId: r1.runId, prompt: 'hold-open' });
+  await until(() => m.getRun(activeResume.run.runId)?.turnCount >= 1);
+
+  // Concurrent resumeRunId & explicit sessionId rejected with 409
+  assert.throws(
+    () => m.startRun({ resumeRunId: r1.runId, prompt: 'concurrent resume' }),
+    err => err.status === 409 && err.message.includes(r1.sessionId) && err.message.includes(activeResume.run.runId),
+  );
+  assert.throws(
+    () => m.startRun({ role: 'review_deep', cwd: dir, sessionId: r1.sessionId, prompt: 'explicit dup' }),
+    err => err.status === 409 && err.message.includes(r1.sessionId),
+  );
+
+  // Dual-lock partial failure REALLY exercises #reserve() rollback:
+  // validateRunParams passes first, then a concurrent holder takes the session lock right before #reserve() acquires device then fails on session.
+  const raceSessId = 'dual-rollback-sess';
+  const raceSessLock = join(dir, 'session-' + createHash('sha256').update(raceSessId).digest('hex'));
+  const devLockPath = join(dir, 'device-' + createHash('sha256').update('emu-rollback').digest('hex'));
+  const origValidate = m.validateRunParams.bind(m);
+  let injectedConflict = false;
+  m.validateRunParams = p => {
+    const out = origValidate(p);
+    if (!injectedConflict && p.deviceSerial === 'emu-rollback') {
+      injectedConflict = true;
+      writeFileSync(raceSessLock, JSON.stringify({ pid: process.pid, runId: 'late-session-holder' }));
+    }
+    return out;
+  };
+  try {
+    assert.throws(
+      () => m.startRun({ role: 'accept_mobile', cwd: dir, deviceSerial: 'emu-rollback', sessionId: raceSessId, prompt: 'dual-conflict' }),
+      err => err.status === 409 && err.message.includes('late-session-holder'),
+    );
+  } finally {
+    m.validateRunParams = origValidate;
+    rmSync(raceSessLock, { force: true });
+  }
+  assert.equal(injectedConflict, true, 'Expected conflict to be injected strictly after validateRunParams');
+  assert.equal(existsSync(devLockPath), false, 'Device lock acquired in #reserve() must be rolled back after session lock 409');
+
+  // Lock guard safety: dead-PID stale guard recovers; live-PID guard & non-directory corrupted guard fail closed without infinite loop
+  const staleGuardSess = 'guard-stale-sess';
+  const staleGuardDir = join(dir, 'session-' + createHash('sha256').update(staleGuardSess).digest('hex') + '.guard');
+  mkdirSync(staleGuardDir, { mode: 0o700 });
+  writeFileSync(join(staleGuardDir, 'pid'), '2147483647:dead-token');
+  const recoveredGuardRun = await m.startRun({ role: 'review_deep', cwd: dir, sessionId: staleGuardSess, prompt: 'recover guard' }).completion;
+  assert.equal(recoveredGuardRun.status, 'completed');
+  assert.equal(existsSync(staleGuardDir), false);
+
+  const liveGuardSess = 'guard-live-sess';
+  const liveGuardDir = join(dir, 'session-' + createHash('sha256').update(liveGuardSess).digest('hex') + '.guard');
+  mkdirSync(liveGuardDir, { mode: 0o700 });
+  writeFileSync(join(liveGuardDir, 'pid'), `${process.pid}:live-token`);
+  assert.throws(
+    () => m.startRun({ role: 'review_deep', cwd: dir, sessionId: liveGuardSess, prompt: 'blocked by live guard' }),
+    err => err.status === 409,
+  );
+  assert.equal(readFileSync(join(liveGuardDir, 'pid'), 'utf8'), `${process.pid}:live-token`, 'Live guard must not be stolen');
+  rmSync(liveGuardDir, { recursive: true, force: true });
+
+  const fileGuardSess = 'guard-file-sess';
+  const fileGuardPath = join(dir, 'session-' + createHash('sha256').update(fileGuardSess).digest('hex') + '.guard');
+  writeFileSync(fileGuardPath, 'not-a-directory');
+  assert.throws(
+    () => m.startRun({ role: 'review_deep', cwd: dir, sessionId: fileGuardSess, prompt: 'corrupt guard' }),
+    err => err.status === 409,
+  );
+  assert.equal(readFileSync(fileGuardPath, 'utf8'), 'not-a-directory', 'Corrupted non-directory guard must fail closed without deletion or infinite loop');
+
+  // Corrupt/unreadable lock file fails closed with 409 and is NOT deleted
+  const corruptLockPath = join(dir, 'session-' + createHash('sha256').update('corrupt-sess').digest('hex'));
+  writeFileSync(corruptLockPath, '{broken json');
+  assert.throws(
+    () => m.startRun({ role: 'review_deep', cwd: dir, sessionId: 'corrupt-sess', prompt: 'touch corrupt' }),
+    err => err.status === 409,
+  );
+  assert.equal(readFileSync(corruptLockPath, 'utf8'), '{broken json', 'Unreadable lock must fail closed without deletion');
+
+  // Cancelling active resume releases the session lock so subsequent resume succeeds
+  await m.cancelRun(activeResume.run.runId);
+  const r3 = await m.startRun({ resumeRunId: r1.runId, prompt: 'follow up after cancel' }).completion;
+  assert.equal(r3.status, 'completed');
+  assert.equal(r3.sessionId, r1.sessionId);
+
+  // startBatch & startBatchAsync reject duplicate sessions before spawning any run
+  assert.throws(
+    () => startBatch(m, { cwd: dir, tasks: [{ resumeRunId: r1.runId, prompt: 'b1' }, { resumeRunId: r1.runId, prompt: 'b2' }] }),
+    err => err.status === 400 && err.message.includes(`Duplicate sessionId in batch: ${r1.sessionId}`),
+  );
+  assert.throws(
+    () => startBatch(m, { cwd: dir, tasks: [{ role: 'review_deep', sessionId: 'shared-sess-1', prompt: 'b1' }, { role: 'review_deep', sessionId: 'shared-sess-1', prompt: 'b2' }] }),
+    err => err.status === 400 && err.message.includes('Duplicate sessionId in batch: shared-sess-1'),
+  );
+  const mDetached = new PiRunManager({ stateDir: dir, piBin: join(dir, 'pi.cjs'), detachedRuns: true, autoPrune: false });
+  t.after(() => mDetached.shutdown());
+  await assert.rejects(
+    () => startBatchAsync(mDetached, { cwd: dir, tasks: [{ resumeRunId: r1.runId, prompt: 'd1' }, { resumeRunId: r1.runId, prompt: 'd2' }] }),
+    err => err.status === 400 && err.message.includes(`Duplicate sessionId in batch: ${r1.sessionId}`),
+  );
+
+  // Turn-0 fallback rotates session lock cleanly: old lock freed, new lock held during fallback, both freed on completion
+  const { dir: dirFb, m: mFb } = fixture(t, `
+    const fs = require('fs');
+    const args = process.argv.slice(2);
+    const model = args[args.indexOf('--model') + 1];
+    const sid = args[args.indexOf('--session-id') + 1];
+    fs.appendFileSync('sids.log', sid + '\\n');
+    if (model === 'primary/rot') {
+      console.error('Model not found');
+      process.exit(1);
+    }
+    console.log(JSON.stringify({ type: 'turn_start' }));
+    setTimeout(() => {
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Verdict: PASS' }] } }));
+      process.exit(0);
+    }, 250);
+  `);
+  mFb.roleRegistry.upsert({ id: 'review_deep', model: 'primary/rot', fallbackModel: 'backup/rot', sessionMode: 'persistent' });
+  const fbJob = mFb.startRun({ role: 'review_deep', cwd: dirFb, prompt: 'rotate lock' });
+  await until(() => existsSync(join(dirFb, 'sids.log')) && readFileSync(join(dirFb, 'sids.log'), 'utf8').trim().split('\n').length >= 2);
+  const [oldSid, newSid] = readFileSync(join(dirFb, 'sids.log'), 'utf8').trim().split('\n');
+  assert.notEqual(oldSid, newSid);
+  const oldLock = join(dirFb, 'session-' + createHash('sha256').update(oldSid).digest('hex'));
+  const newLock = join(dirFb, 'session-' + createHash('sha256').update(newSid).digest('hex'));
+  assert.equal(existsSync(oldLock), false, 'Old session lock must be released after turn-0 rotation');
+  assert.equal(existsSync(newLock), true, 'New session lock must be held while fallback is running');
+  assert.throws(
+    () => mFb.startRun({ role: 'review_deep', cwd: dirFb, sessionId: newSid, prompt: 'collide rotated' }),
+    err => err.status === 409,
+  );
+  const fbFinal = await fbJob.completion;
+  assert.equal(fbFinal.status, 'completed');
+  assert.equal(existsSync(newLock), false, 'Rotated session lock must be released on completion');
+
+  // Real cross-process stale-lock race: two OS processes race to claim a stale lock -> strictly 1 wins, 1 gets 409, loser never deletes winner's lock
+  const raceSession = 'cross-proc-stale-session';
+  const raceLockPath = join(dir, 'session-' + createHash('sha256').update(raceSession).digest('hex'));
+  writeFileSync(raceLockPath, JSON.stringify({ pid: 2147483647, runId: 'dead-holder' }));
+  const runManagerUrl = new URL('../lib/run-manager.mjs', import.meta.url).href;
+  const racerScript = `
+    import { PiRunManager } from ${JSON.stringify(runManagerUrl)};
+    const m = new PiRunManager({ stateDir: process.env.STATE_DIR, piBin: process.env.PI_BIN, autoPrune: false, watchdogIntervalMs: 500 });
+    try {
+      const { run } = m.startRun({ role: 'review_deep', cwd: process.env.STATE_DIR, sessionId: process.env.SESS_ID, prompt: 'hold-open' });
+      process.send?.({ ok: true, runId: run.runId, pid: run.pid });
+      process.on('message', async msg => {
+        if (msg === 'stop') { await m.shutdown(); process.exit(0); }
+      });
+    } catch (e) {
+      process.send?.({ ok: false, status: e.status || 0, message: e.message });
+      process.exit(0);
+    }
+  `;
+  const racerPath = join(dir, 'racer.mjs');
+  writeFileSync(racerPath, racerScript);
+  const spawnRacer = () => new Promise(resolve => {
+    const child = spawn(process.execPath, [racerPath], {
+      env: { ...process.env, STATE_DIR: dir, PI_BIN: join(dir, 'pi.cjs'), SESS_ID: raceSession },
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    });
+    let stderr = '';
+    child.stderr.on('data', d => { stderr += d; });
+    child.once('message', msg => resolve({ child, msg, stderr }));
+    child.once('exit', code => resolve({ child, msg: null, code, stderr }));
+  });
+  const racers = await Promise.all([spawnRacer(), spawnRacer()]);
+  t.after(async () => {
+    for (const r of racers) {
+      if (r.msg?.runId) {
+        await killProcessTree(r.msg.pid || 0, r.msg.pid || 0, { graceMs: 100, runId: r.msg.runId, verifyPidOwner: true }).catch(() => {});
+      }
+      try { r.child.kill('SIGKILL'); } catch {}
+    }
+  });
+  const winners = racers.filter(r => r.msg?.ok === true);
+  const losers = racers.filter(r => r.msg?.ok === false);
+  assert.equal(winners.length, 1, `Expected strictly 1 cross-process lock winner, got: ${JSON.stringify(racers.map(r => r.msg || r.stderr))}`);
+  assert.equal(losers.length, 1, `Expected strictly 1 cross-process lock loser, got: ${JSON.stringify(racers.map(r => r.msg || r.stderr))}`);
+  assert.equal(losers[0].msg.status, 409);
+  // Wait for loser process to exit fully, then verify winner's lock is STILL intact on disk
+  await new Promise(res => { if (losers[0].child.exitCode !== null) res(); else losers[0].child.once('exit', res); });
+  assert.equal(existsSync(raceLockPath), true, 'Loser process must NEVER unlink winner lock');
+  assert.equal(JSON.parse(readFileSync(raceLockPath, 'utf8')).runId, winners[0].msg.runId);
+  winners[0].child.send('stop');
+  await new Promise(res => winners[0].child.once('exit', res));
+  assert.equal(existsSync(raceLockPath), false, 'Winner lock must be released after winner shuts down');
 });
