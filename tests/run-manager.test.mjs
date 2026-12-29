@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1422,4 +1422,163 @@ test('sessionId mutex enforces atomic cross-process locking, rollback, guard saf
   winners[0].child.send('stop');
   await new Promise(res => winners[0].child.once('exit', res));
   assert.equal(existsSync(raceLockPath), false, 'Winner lock must be released after winner shuts down');
+});
+test('spawnDetachedRun surfaces bounded stderr diagnostics on startup crash, preserves IPC error status, and avoids EPIPE/temp leaks', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-det-err-'));
+  const errTempDir = join(dir, 'errtmp');
+  mkdirSync(errTempDir, { recursive: true });
+  const discPidPath = join(dir, 'disc-alive.pid');
+  let holder = null;
+  t.after(async () => {
+    try {
+      const p = Number(readFileSync(discPidPath, 'utf8').trim());
+      if (Number.isInteger(p) && p > 1) process.kill(p, 'SIGKILL');
+    } catch {}
+    if (holder) await holder.shutdown().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. ESM missing export / syntax error during startup surfaces exact stderr tail and cleans temp file
+  const modFile = join(dir, 'empty-mod.mjs');
+  const brokenCli = join(dir, 'broken-import.mjs');
+  writeFileSync(modFile, 'export const ok = 1;\n');
+  writeFileSync(brokenCli, `import { missingWaitHelper } from './empty-mod.mjs';\nconsole.log(missingWaitHelper);\n`);
+  await assert.rejects(
+    () => spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'test' }, { stateDir: dir, cliPath: brokenCli, errTempDir }),
+    err => err.status === 500
+      && /Detached run owner exited before start: 1/.test(err.message)
+      && /missingWaitHelper/.test(err.message)
+      && /SyntaxError/.test(err.message),
+  );
+  assert.deepEqual(readdirSync(errTempDir), [], 'Temp stderr log must be cleaned up after startup crash');
+
+  // 2. Large (>20 KiB) 3-byte UTF-8 (offset intentionally mid-character) and 4-byte emoji stderr tails stay well-formed and bounded
+  const noisyCli = join(dir, 'noisy-crash.mjs');
+  // 8000*3 + 26 = 24026 bytes -> 24026 - 16384 = 7642 -> 7642 % 3 === 1 (cuts mid-3-byte UTF-8 char!)
+  writeFileSync(noisyCli, `process.stderr.write('汉'.repeat(8000) + '\\nFATAL_TAIL_MARKER: boom!\\n'); process.exit(2);\n`);
+  let noisyErr;
+  await assert.rejects(
+    () => spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'noisy' }, { stateDir: dir, cliPath: noisyCli, errTempDir }),
+    err => { noisyErr = err; return err.status === 500; },
+  );
+  assert.match(noisyErr.message, /Detached run owner exited before start: 2/);
+  assert.match(noisyErr.message, /FATAL_TAIL_MARKER: boom!/);
+  assert.ok(noisyErr.message.length <= 1700, `Expected bounded stderr message, got ${noisyErr.message.length} chars`);
+  assert.ok(!noisyErr.message.includes('\uFFFD'), 'Bounded UTF-8 tail must not contain replacement char');
+  assert.equal(noisyErr.message.isWellFormed(), true, 'Bounded UTF-8 tail must be well-formed UTF-16');
+  assert.deepEqual(readdirSync(errTempDir), []);
+
+  const emojiCli = join(dir, 'emoji-crash.mjs');
+  writeFileSync(emojiCli, `process.stderr.write('x' + '😀'.repeat(6000) + '\\nEMOJI_TAIL_OK\\n'); process.exit(2);\n`);
+  let emojiErr;
+  await assert.rejects(
+    () => spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'emoji' }, { stateDir: dir, cliPath: emojiCli, errTempDir }),
+    err => { emojiErr = err; return err.status === 500; },
+  );
+  assert.match(emojiErr.message, /EMOJI_TAIL_OK/);
+  assert.ok(!emojiErr.message.includes('\uFFFD'));
+  assert.equal(emojiErr.message.isWellFormed(), true, '4-byte emoji tail slice must not leave orphaned UTF-16 surrogate');
+  assert.deepEqual(readdirSync(errTempDir), []);
+
+  // 3. Signal termination before start reports signal name rather than null
+  if (process.platform !== 'win32') {
+    const sigCli = join(dir, 'sig-crash.mjs');
+    writeFileSync(sigCli, `console.error('killed during boot'); process.kill(process.pid, 'SIGTERM');\n`);
+    await assert.rejects(
+      () => spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'sig' }, { stateDir: dir, cliPath: sigCli, errTempDir }),
+      err => err.status === 500
+        && /Detached run owner exited before start: signal SIGTERM/.test(err.message)
+        && /killed during boot/.test(err.message),
+    );
+    assert.deepEqual(readdirSync(errTempDir), []);
+  }
+
+  // 4. IPC disconnect before startup reply while owner stays alive settles promptly with 500 instead of hanging (and does not kill owner)
+  const discCli = join(dir, 'disconnect-alive.mjs');
+  writeFileSync(discCli, `
+    import { writeFileSync } from 'node:fs';
+    process.once('message', () => {
+      writeFileSync(${JSON.stringify(discPidPath)}, String(process.pid));
+      process.stderr.write('ipc dropped before reply\\n');
+      process.disconnect();
+      setTimeout(() => process.exit(0), 15000);
+    });
+  `);
+  await assert.rejects(
+    () => Promise.race([
+      spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'disc' }, { stateDir: dir, cliPath: discCli, errTempDir }),
+      sleep(3000).then(() => { throw new Error('TEST_TIMEOUT: spawnDetachedRun hung after IPC disconnect'); }),
+    ]),
+    err => err.status === 500
+      && /Detached run owner disconnected before start/.test(err.message)
+      && /ipc dropped before reply/.test(err.message),
+  );
+  const discOwnerPid = Number(readFileSync(discPidPath, 'utf8').trim());
+  assert.equal(pidAlive(discOwnerPid), true, 'Parent must not kill detached owner solely on IPC disconnect');
+  try { process.kill(discOwnerPid, 'SIGKILL'); } catch {}
+  if (process.platform !== 'win32') assert.deepEqual(readdirSync(errTempDir), []);
+
+  // 5. Owner startup error without explicit HTTP status defaults to 500 (not Sidecar 400); unwritable errTempDir degrades gracefully
+  const noStatusCli = join(dir, 'nostatus-err.mjs');
+  writeFileSync(noStatusCli, `
+    process.once('message', () => {
+      process.send({ error: 'EACCES: permission denied' }, () => process.exit(1));
+    });
+  `);
+  await assert.rejects(
+    () => spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'eacces' }, { stateDir: dir, cliPath: noStatusCli, errTempDir }),
+    err => err.status === 500 && /EACCES: permission denied/.test(err.message),
+  );
+  // Passing a regular file path as errTempDir forces openSync failure -> must degrade gracefully without crashing
+  const notADir = join(dir, 'not-a-dir.txt');
+  writeFileSync(notADir, 'x');
+  await assert.rejects(
+    () => spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'degrade' }, { stateDir: dir, cliPath: brokenCli, errTempDir: notADir }),
+    err => err.status === 500 && /Detached run owner exited before start: 1/.test(err.message),
+  );
+
+  // 6. Real bin/agy-pi.mjs --own-run preserves application error message & HTTP status (400 / 409) via IPC flush before exit(1)
+  const piBin = join(dir, 'pi.cjs');
+  writeFileSync(piBin, '#!/usr/bin/env node\nconsole.log(JSON.stringify({type:"turn_start"})); setInterval(()=>{}, 1000);\n', { mode: 0o755 });
+  await assert.rejects(
+    () => spawnDetachedRun({ role: 'nonexistent_role_xyz', cwd: dir, prompt: 'bad role' }, { stateDir: dir, piBin, errTempDir }),
+    err => err.status === 400 && /Unknown role: nonexistent_role_xyz/.test(err.message),
+  );
+  holder = new PiRunManager({ stateDir: dir, piBin, autoPrune: false });
+  const held = holder.startRun({ role: 'review_deep', cwd: dir, sessionId: 'ipc-flush-sess', prompt: 'hold' });
+  await until(() => holder.getRun(held.run.runId)?.turnCount >= 1);
+  await assert.rejects(
+    () => spawnDetachedRun({ role: 'review_deep', cwd: dir, sessionId: 'ipc-flush-sess', prompt: 'dup' }, { stateDir: dir, piBin, errTempDir }),
+    err => err.status === 409 && /ipc-flush-sess/.test(err.message),
+  );
+  await holder.cancelRun(held.run.runId);
+  assert.deepEqual(readdirSync(errTempDir), []);
+
+  // 7. Healthy detached owner survives writing late stderr strictly AFTER IPC disconnect (callback-verified, no EPIPE/SIGPIPE) and leaves 0 temp files
+  const lateErrCli = join(dir, 'late-stderr-owner.mjs');
+  const markerPath = join(dir, 'late-stderr-ok.txt');
+  const latePidPath = join(dir, 'late-stderr.pid');
+  writeFileSync(lateErrCli, `
+    import { writeFileSync } from 'node:fs';
+    writeFileSync(${JSON.stringify(latePidPath)}, String(process.pid));
+    process.once('disconnect', () => {
+      process.stderr.write('late warning after parent disconnect\\n', err => {
+        if (!err) writeFileSync(${JSON.stringify(markerPath)}, 'survived');
+        process.exit(err ? 1 : 0);
+      });
+    });
+    process.once('message', () => {
+      process.send({ data: { ok: true } });
+    });
+  `);
+  const res = await spawnDetachedRun({ role: 'review_routine', cwd: dir, prompt: 'ok' }, { stateDir: dir, cliPath: lateErrCli, errTempDir });
+  assert.deepEqual(res, { ok: true });
+  if (process.platform !== 'win32') {
+    assert.deepEqual(readdirSync(errTempDir), [], 'POSIX must unlink startup stderr temp file immediately on success');
+  }
+  await until(() => existsSync(markerPath), 3000);
+  assert.equal(readFileSync(markerPath, 'utf8'), 'survived');
+  const latePid = Number(readFileSync(latePidPath, 'utf8').trim());
+  await until(() => !pidAlive(latePid), 3000);
+  assert.deepEqual(readdirSync(errTempDir), [], 'Temp stderr dir must be empty after detached owner exits');
 });

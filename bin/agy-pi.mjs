@@ -105,19 +105,36 @@ async function main(){
   throw Error('Usage: agy-pi <wait|run|status|cancel|roles> [options]');
 }
 if(process.argv[2]==='--own-run' && process.send){
+  const sendIpc = payload => new Promise(ok => {
+    if (!process.connected) return ok(false);
+    let done = false;
+    const finish = sent => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.off('disconnect', onDisconnect);
+      ok(sent);
+    };
+    const onDisconnect = () => finish(false);
+    const timer = setTimeout(() => finish(false), 5000);
+    timer.unref?.();
+    process.once('disconnect', onDisconnect);
+    try { process.send(payload, err => finish(!err)); }
+    catch { finish(false); }
+  });
   process.once('message',async({params,stateDir,piBin})=>{
     let m;
     try{
       m=new PiRunManager({stateDir,piBin});
       await m.waitForReconciliations();
       const {run,completion}=m.startRun(params);
-      process.send({data:{run,waitCommand:waitForRunsCommand([run],stateDir)}});
+      await sendIpc({data:{run,waitCommand:waitForRunsCommand([run],stateDir)}});
       await completion;
       await m.waitForReconciliations();
       process.exit(0);
     }catch(e){
       if(m) await m.waitForReconciliations().catch(()=>{});
-      process.send({error:e.message,status:e.status});
+      await sendIpc({error:e?.message || String(e),status:e?.status});
       process.exit(1);
     }
   });
