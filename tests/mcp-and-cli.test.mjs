@@ -120,6 +120,19 @@ test('MCP sync deadline returns a usable run ID; result stays bounded and batch 
   const bad=await call('pi_batch_run',{tasks:[{...p,deviceSerial:'x'},{...p,deviceSerial:'x'}]});assert(bad.isError);assert.equal((await call('pi_status',{})).structuredContent.runs.length,1);
   await cli('wait',runId);const result=await call('pi_result',{runId,maxChars:100000});assert(!result.isError);assert(Buffer.byteLength(JSON.stringify(result))<8500);assert.match(result.content[0].text,/Verdict: pass/);
   const batch=await call('pi_batch_run',{cwd:dir,tasks:[p,p]});await cli('wait',...batch.structuredContent.runIds);assert.match(batch.structuredContent.waitCommand,/--mode all/);
+  const astra={...p,model:'openai/gpt-6.3-astra',thinking:'persistent'};
+  const long=await call('pi_run',astra);
+  assert(!long.isError);assert.equal(long.structuredContent.thinking,'persistent');
+  assert.match(long.structuredContent.waitCommand,/--timeout 600\b/);
+  const longId=long.structuredContent.runId;
+  assert.match(long.structuredContent.waitCommand,new RegExp(longId));
+  await cli('wait',longId,'--timeout','600');
+  const mixed=await call('pi_batch_run',{tasks:[p,astra]});
+  assert.match(mixed.structuredContent.waitCommand,/--timeout 600\b/);
+  await cli('wait',...mixed.structuredContent.runIds);
+  const mixedStatus=await call('pi_status',{runIds:mixed.structuredContent.runIds});
+  assert.deepEqual(mixedStatus.structuredContent.runs.map(r=>r.thinking),['','persistent']);
+  assert.doesNotMatch(waitCommand,/--timeout/);
   // MCP pi_run supports resumeRunId with only prompt
   const pers=await call('pi_run',{role:'implement_logic',cwd:dir,prompt:'round 1',mode:'sync',syncWaitSec:10});
   assert(!pers.isError);assert.ok(pers.structuredContent.sessionId);

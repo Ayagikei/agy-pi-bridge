@@ -169,6 +169,18 @@ Overrides are stored in `~/.gemini/antigravity/plugin_state/agy-pi-bridge/profil
 
 ---
 
+## Astra persistent thinking
+
+Ask AGY to “use persistent mode to review this diff and monitor it to completion”. Requires Pi with ChatGPT sign-in and an extension exposing `--persistent` (e.g. `pi-astra-persistent`; check `pi --help`). Reload MCP and the sidecar after updates, and start a fresh AGY conversation for the rules.
+
+```json
+{"role":"review_deep","cwd":"/absolute/project","prompt":"Review this diff and cite evidence","model":"openai/gpt-6.3-astra","thinking":"persistent","mode":"async"}
+```
+
+Pass this to `pi_run`. Run the returned `waitCommand` in the background. Completion or stalls wake AGY early; otherwise check in every 600 seconds. Exit 124 is not a failed worker: inspect `pi_status` and reattach the waiter to the same ID, never relaunch the task. Use `--no-stall-exit` for a known silent operation. On completion inspect `pi_result`. After disconnects, recover by ID; wakeups require a listening host.
+
+Default idle alert and hard timeout are raised to at least 600 seconds and 24 hours respectively, unless supplied per task. This is not a runtime guarantee. Separate from session retention; fallback uses native thinking and each resumed dispatch needs a new opt-in. See the [agent workflow](skills/pi-bridge/SKILL.md).
+
 ## MCP Tools & CLI Reference
 
 ### MCP Tools (`agy-pi-bridge_bridge`)

@@ -1,6 +1,6 @@
 ---
 name: pi-bridge
-description: Orchestrate Pi CLI agents from Antigravity with configurable roles, sync/async dispatch, zero-polling event wait, streaming JSONL liveness monitoring, and the Pi Bridge Roles Studio sidecar panel. Activate when dispatching, monitoring, cancelling, or configuring Pi agent roles.
+description: Use for Pi delegation from Antigravity, including 持续模式 (Astra persistent thinking), background waitCommand check-ins, resume, cancellation, roles and the Pi Bridge sidecar.
 ---
 
 # Pi Agent Bridge (`/pi-bridge`)
@@ -28,6 +28,24 @@ Call via `call_mcp_tool(ServerName: "agy-pi-bridge_bridge", ToolName: "<tool>", 
 
 6. **`pi_roles`** — Inspect or modify role definitions (`operation: "list" | "get" | "upsert" | "delete" | "reset" | "models"`). Edits persist atomically to `profiles.json` and apply immediately.
 
+## 持续模式 / Persistent thinking
+
+“用持续模式让 Pi …” / “use persistent mode” means the **Astra effort for this dispatch**, not a stored session, `pi_roles` update, or a prompt loop. An ordinary long task does not imply opt-in. A request to check an existing task starts with `pi_status`, not `pi_run`.
+
+For “用持续模式审查当前 diff，跟到结束”, call `pi_run` once with arguments like these (replace the path and scope):
+
+```json
+{"role":"review_deep","cwd":"/absolute/project","prompt":"Review the current diff read-only. Cite concrete regressions with file and line, or report none.","model":"openai/gpt-6.3-astra","thinking":"persistent","mode":"async"}
+```
+
+Choose a role matching the actual task, e.g. `implement_hard` for approved logic changes. Preserve permissions and explicit limits. Pi needs ChatGPT sign-in and an extension registering `--persistent`, **not** `--thinking persistent`. If the option is unknown or the bridge rejects the mode, report the missing extension or stale MCP/sidecar; do not retry as ordinary thinking without telling the user. Long requests can consume more quota. The bridge defaults to at least 600 s idle alert and 24 h hard timeout, unless explicitly overridden per run. Soft timeout is advisory. This is not a promised duration.
+
+1. Keep `runId` and `waitCommand`. Start exactly one background `run_command` (`WaitMsBeforeAsync: 500`) with that command, including `--timeout 600` and any `--state-dir`. Do not block an MCP call for 10 minutes. For `pi_batch_run` opt in per task; use the combined waiter and inspect all IDs. Never duplicate waiters.
+2. When it exits `124`, call `pi_status` with the same `runId` or `runIds`. A deadline ends only the waiter. Compare turn/tool counts, recent progress and child activity; check `pi_result(section: "timeline")` if unclear. If still `healthy` or `busy_child`, re-run that same background wait. Repeat until terminal, without prompting Pi or scheduling another worker. If status already changed to terminal, collect the result instead.
+3. `stalled` is a liveness alert. Inspect recent tools, retries and processes. If legitimately quiet, append `--no-stall-exit` for one 600 s wait to avoid instant repeat wakeups. If blocked, surface evidence and ask for needed input; use `pi_cancel` only when authorized. A `fallbackUsed` model no longer has the requested Astra effort; disclose it.
+4. On terminal status (`0` success, `1` error, `130` cancelled), read `pi_result` (use `section: "errors"` for failures), validate claimed outputs and report partial work or gaps. For a mixed batch, collect each terminal result and keep listening for active siblings. If a waiter fails or AGY reconnects, check `pi_status` before assuming the worker stopped. Recover a missing waiter with `node "<plugin-root>/bin/agy-pi.mjs" wait <runId> --timeout 600` using the original state directory. Wakeup requires a live listening host.
+5. Only for a **new follow-up** on a terminal run with `sessionId`, use `resumeRunId` + a fresh prompt. Explicitly pass `thinking: "persistent"`, the Astra model and `mode: "async"` again if requested. A plain resume uses native thinking. Never resume an active run.
+
 ## Zero-Polling Long-Task Workflow
 
 For tasks expected to run longer than ~2 minutes (implementation, deep review, mobile acceptance):
@@ -41,7 +59,7 @@ For tasks expected to run longer than ~2 minutes (implementation, deep review, m
 4. When the Pi run finishes—or triggers the idle/CPU stall detector—`agy-pi wait` exits immediately and prints a concise structured summary, waking Antigravity automatically with zero polling turns:
    - Exit `0`: completed cleanly.
    - Exit `1`: failed (inspect `error` / `resultPath`).
-   - Exit `124`: `stalled` alert (no JSONL events for `idleTimeoutSec` and no active child CPU; process is still alive and stdout includes idle seconds, process-tree CPU summary, and the last 3 tools within the output budget so you can decide immediately without extra `pi_status` calls). For legitimately long remote (`ssh`) or silent commands, re-attach with `--no-stall-exit` to wait until completion or `hardTimeoutSec`.
+   - Exit `124`: bounded wait expired or `stalled` alert (worker stays alive). Inspect health before acting. For verified silent work use `--no-stall-exit`; retain `--timeout 600` for persistent thinking.
    - Exit `130`: cancelled.
 
 ## Sidecar UI Panel (Live Monitor & Roles Studio)

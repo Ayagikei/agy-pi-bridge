@@ -27,6 +27,30 @@ test('argv, prompt and authoritative assistant text survive a provider fallback'
   const [first,last]=readFileSync(join(dir,'args'),'utf8').trim().split('\n').map(JSON.parse);assert(first.includes('--session-id'));assert.equal(first.at(-2),'--');assert.match(first.at(-1),/^-inspect[\s\S]*README.md[\s\S]*dev-1/);assert(first.includes('--thinking'));assert(!last.includes('--thinking'));assert.match(last[last.indexOf('--append-system-prompt')+1],/Extra rules/);assert(!last[last.indexOf('--exclude-tools')+1].includes('bash'));
   assert.match(readFileSync(r.eventsPath,'utf8'),/bridge_fallback/);assert.equal(m.getRunDetail(r.runId).promptText,first.at(-1));
 });
+test('persistent effort is run-only; resume, fallback, and ordinary jobs use native levels',async t=>{
+  const {dir,m,start}=fixture(t,`const args=process.argv.slice(2);
+    require('fs').appendFileSync('args',JSON.stringify(args)+'\\n');
+    if(args.includes('--persistent') && args.at(-1).startsWith('quota')){console.error('429 rate limit');process.exit(1)}
+    console.log('{"type":"agent_settled"}');`);
+  const role='review_deep',model='openai/gpt-6.3-astra',thinking='persistent';
+  m.roleRegistry.upsert({id:role,model,thinking:'high',fallbackModel:'grok-cli/grok-4.7'});
+  assert.throws(()=>m.roleRegistry.upsert({id:role,thinking}),/Invalid thinking/);
+  assert.throws(()=>start({role,model:'openai/gpt-6-luna',thinking}),/gpt-6.3-astra/);
+  const params={role,thinking,cwd:dir,prompt:'inspect'};
+  const {run,waitCommand}=await startAndWait(m,params);
+  assert.equal(run.status,'running');assert.match(waitCommand,/--timeout 600\b/);
+  assert.equal(run.hardTimeoutSec,86400);assert.equal(run.idleTimeoutSec,600);
+  assert.deepEqual(m.validateRunParams({...params,hardTimeoutSec:20,idleTimeoutSec:5,softTimeoutSec:10}).limits,{hardTimeoutSec:20,idleTimeoutSec:5,softTimeoutSec:10});
+  await m.waitForRun(run.runId);
+  const resumed=await start({resumeRunId:run.runId,role}).completion;
+  assert.equal(resumed.sessionId,run.sessionId);assert.equal(resumed.thinking,'high');assert.equal(resumed.hardTimeoutSec,1800);
+  await start({resumeRunId:run.runId,role,thinking}).completion;
+  const fallback=await start({role,thinking,prompt:'quota'}).completion;
+  assert.equal(fallback.fallbackUsed,'grok-cli/grok-4.7');assert.equal(fallback.thinking,'high');
+  const launches=readFileSync(join(dir,'args'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(launches.map(a=>a.includes('--persistent')),[true,false,true,true,false]);
+  assert.deepEqual(launches.map(a=>a.includes('--thinking')?a[a.indexOf('--thinking')+1]:null),[null,'high',null,null,'high']);
+});
 test('Codex Fast is opt-in and follows the provider on each launch',async t=>{
   const {dir,m,start}=fixture(t,`const args=process.argv.slice(2);
     require('fs').appendFileSync('args',JSON.stringify(args)+'\\n');

@@ -12,7 +12,7 @@ const str={type:'string'}, num={type:'number'}, bool={type:'boolean'}, strings={
 const task={role:str,cwd:str,prompt:str,resumeRunId:str,mode:{enum:['auto','sync','async']},syncWaitSec:num,model:str,thinking:str,allowMcp:bool,allowedMcpServers:strings,deviceSerial:str,sessionId:str,extraSystemPrompt:str,whitelist:strings,label:str,idleTimeoutSec:num,softTimeoutSec:num,hardTimeoutSec:num};
 function tool(name,description,properties,required=[]){return {name,description,inputSchema:{type:'object',properties,required}};}
 const tools=[
-  tool('pi_run','Start Pi with a role (or resume a finished persistent run via resumeRunId, inheriting role/cwd/sessionId/deviceSerial). A wait deadline returns the running ID without cancelling it.',task,['prompt']),
+  tool('pi_run','Start Pi or resume a retained session via resumeRunId. For 持续模式 use thinking="persistent", model="openai/gpt-6.3-astra", mode="async". Run waitCommand in background; on 124 inspect pi_status and reattach to the same run until terminal. Opt in again on resume.',task,['prompt']),
   tool('pi_batch_run','Start independent tasks and return one wait command.',{tasks:{type:'array',items:{type:'object',properties:task,required:['prompt']}},cwd:str},['tasks']),
   tool('pi_status','Inspect runs by ID or list active and recent runs.',{runId:str,runIds:strings}),
   tool('pi_result','Read the verdict, excerpts, errors or tool timeline; full output remains on disk.',{runId:str,section:{enum:['summary','full_excerpt','errors','timeline']},maxChars:num},['runId']),
@@ -26,7 +26,7 @@ function result(text,structuredContent={},isError=false){
   while(size()>8300 && value.content[0].text.length>1) value.content[0].text=truncateText(value.content[0].text,Math.max(1,Math.floor(value.content[0].text.length*.8)));
   return value;
 }
-function compact(r){return {runId:r.runId,role:r.role,status:r.status,health:r.health,settled:Boolean(r.settled),elapsedMs:r.durationMs ?? (r.startedAt && (r.status==='running'||r.status==='queued') ? Math.max(0,Date.now()-r.startedAt) : (r.elapsedMs ?? 0)),turnCount:r.turnCount || 0,toolCount:r.toolCount || 0,lastTool:r.lastTool || null,lastProgress:r.lastProgress || null,softTimeoutExceeded:Boolean(r.softTimeoutExceeded),label:r.label || null,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath || null,eventsPruned:Boolean(r.eventsPruned)};}
+function compact(r){return {runId:r.runId,role:r.role,model:r.model,thinking:r.thinking,fallbackUsed:r.fallbackUsed,status:r.status,health:r.health,settled:Boolean(r.settled),elapsedMs:r.durationMs ?? (r.startedAt && (r.status==='running'||r.status==='queued') ? Math.max(0,Date.now()-r.startedAt) : (r.elapsedMs ?? 0)),turnCount:r.turnCount || 0,toolCount:r.toolCount || 0,lastTool:r.lastTool || null,lastProgress:r.lastProgress || null,softTimeoutExceeded:Boolean(r.softTimeoutExceeded),label:r.label || null,sessionId:r.sessionId || null,resumedFrom:r.resumedFrom || null,resultPath:r.resultPath,eventsPath:r.eventsPath || null,eventsPruned:Boolean(r.eventsPruned)};}
 function parseJsonField(obj, key, expected) {
   const val = obj?.[key];
   if (typeof val !== 'string') return;

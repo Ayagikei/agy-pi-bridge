@@ -2,12 +2,20 @@
 
 When `agy-pi-bridge` is enabled, prefer its MCP tools (`agy-pi-bridge_bridge`) over hand-crafting raw `pi -p` shell pipelines.
 
+## 持续模式 / Astra persistent thinking
+
+When the user asks to **use** “持续模式”, “持续推理” or “persistent mode” for a Pi task, call `pi_run` once with the appropriate role, absolute `cwd`, task + completion criteria in `prompt`, `model: "openai/gpt-6.3-astra"`, `thinking: "persistent"`, `mode: "async"`. Never enable by default, change a role, or confuse it with session retention. Monitoring an existing run is NOT a new dispatch.
+
+- Save `runId` and run the returned `waitCommand` unchanged in **one** background `run_command` (`WaitMsBeforeAsync: 500`). It includes `--timeout 600`. Stop issuing polls; a terminal event or stall can wake you earlier.
+- Exit `124` is a checkpoint, **not cancellation**. Inspect `pi_status` for that ID, compare progress/tools/health, report material changes. While running, reattach the same wait command after each check. For a verified silent operation still marked `stalled`, append `--no-stall-exit` for the next bounded wait. Never send “continue”, resume, or start a duplicate worker just to monitor it.
+- At terminal status inspect `pi_result` and verify outputs. Report fallback (no longer persistent), failure or cancellation honestly. After a disconnect, look up the original ID first. See `skills/pi-bridge/SKILL.md` for recovery and batches.
+
 ## Calling Convention & Quick Schemas (`ServerName: "agy-pi-bridge_bridge"`)
 
 Tools ship in lazy mode so they are never dropped by Antigravity's eager-tool budget. Call them directly via `call_mcp_tool(ServerName: "agy-pi-bridge_bridge", ToolName: "<tool>", Arguments: {...})` **without reading `mcp/agy-pi-bridge_bridge/*.json` first** (or invoke `mcp_agy-pi-bridge_bridge_<tool>` directly if exposed eagerly):
 
 - `pi_run`: `{ prompt, role?, cwd?, resumeRunId?, mode?: "auto"|"sync"|"async", syncWaitSec?: <=140, sessionId?, model?, thinking?, allowMcp?: boolean, allowedMcpServers?: string[], deviceSerial?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }`
-  - To continue a finished or cancelled persistent run without re-specifying fields, pass `resumeRunId` + the follow-up `prompt` (automatically inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, `thinking`, and `allowMcp`/`allowedMcpServers`).
+  - To continue a terminal run with a retained session, pass `resumeRunId` + the follow-up `prompt`. Inherits `role`, `cwd`, `sessionId`, `deviceSerial`, `model`, native `thinking`, and `allowMcp`/`allowedMcpServers`. Persistent **effort** must be requested again.
   - Short exploration or routine reviews (<2 min): use `mode: "auto"` (returns the structured result in 1 turn if finished within `syncWaitSec`, or degrades gracefully to `status: "running"` with `runId` and `waitCommand`).
   - Long implementation, deep review, or device acceptance (>2 min): use `mode: "async"` and attach the returned `waitCommand` via a background `run_command` (`WaitMsBeforeAsync: 500`) for zero-polling Reactive Wakeup instead of manual `schedule` polling or `ps`/`tail` checks.
 - `pi_batch_run`: `{ tasks: [{ prompt, role?, cwd?, resumeRunId?, deviceSerial?, model?, thinking?, allowMcp?: boolean, allowedMcpServers?: string[], sessionId?, whitelist?: string[], label?, extraSystemPrompt?, idleTimeoutSec?, softTimeoutSec?, hardTimeoutSec? }], cwd? }` — launch multiple independent roles in parallel (enforces `deviceSerial` exclusivity) and wait via one combined `waitCommand`. Under lazy `call_mcp_tool`, pass `tasks` as a JSON string (`JSON.stringify([...])`) or use parallel `pi_run` calls to avoid host nested-array corruption.

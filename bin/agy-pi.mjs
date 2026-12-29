@@ -3,7 +3,7 @@ import { existsSync, readFileSync, watch } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { callSidecarBridge, getSharedStateDir, readLiveBridgeInfo } from '../lib/bridge.mjs';
-import { PiRunManager, active, spawnDetachedRun, startAndWait, waitCommand } from '../lib/run-manager.mjs';
+import { PiRunManager, active, spawnDetachedRun, startAndWait, waitForRunsCommand } from '../lib/run-manager.mjs';
 import { listAvailableModels, formatModelListText } from '../lib/profiles.mjs';
 import { formatMultiRunJson, formatMultiRunReport, formatRunSummaryText } from '../lib/format.mjs';
 
@@ -111,7 +111,7 @@ if(process.argv[2]==='--own-run' && process.send){
       m=new PiRunManager({stateDir,piBin});
       await m.waitForReconciliations();
       const {run,completion}=m.startRun(params);
-      process.send({data:{run,waitCommand:waitCommand([run.runId],stateDir)}});
+      process.send({data:{run,waitCommand:waitForRunsCommand([run],stateDir)}});
       await completion;
       await m.waitForReconciliations();
       process.exit(0);

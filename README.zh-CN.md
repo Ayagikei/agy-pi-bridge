@@ -172,6 +172,18 @@ git clone https://github.com/Ayagikei/agy-pi-bridge.git ~/.gemini/config/plugins
 
 ---
 
+## Astra 持续模式
+
+对 AGY 说「用持续模式让 Pi 审查当前改动，跟到结束」。这只开启本次任务的推理参数，不修改角色，也不等于保存会话。Pi 端需用 ChatGPT 登录并加载支持 `--persistent` 的扩展（如 `pi-astra-persistent`）；用 `pi --help` 核对。更新插件后重新加载 AGY 的 MCP 和 Sidecar，开新会话读取规则。
+
+```json
+{"role":"review_deep","cwd":"/absolute/project","prompt":"检查当前改动，列出可复现的问题和依据","model":"openai/gpt-6.3-astra","thinking":"persistent","mode":"async"}
+```
+
+将上述参数交给 `pi_run`。AGY 在后台执行返回的 `waitCommand`，任务结束或疑似停滞时提前唤醒，否则每 600 秒返回一次。退出码 `124` 不代表任务失败：看 `pi_status`，仍在运行就继续等待原 `runId`，不要再次派发。持续静默但正常的任务可在原等待命令后加 `--no-stall-exit`。完成后检查 `pi_result`。关闭 AGY 会话后不保证自动唤醒，重连时先按 ID 查状态。
+
+默认空闲告警至少 600 秒，硬超时至少 24 小时，任务显式传入的超时优先；不保证运行时长。切换到备用模型会退出持续模式。恢复已结束且保存了会话的任务时，要继续使用此模式需再传 `thinking: "persistent"` 和 Astra 模型。详见[监听与异常处理](skills/pi-bridge/SKILL.md)。
+
 ## MCP 工具与 CLI 速查
 
 ### MCP 工具（`agy-pi-bridge_bridge`）
