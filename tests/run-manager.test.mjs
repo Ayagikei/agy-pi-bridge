@@ -4,8 +4,8 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { PiRunManager, spawnDetachedRun, startAndWait, startBatch, startBatchAsync } from '../lib/run-manager.mjs';
-import { isSharedDaemonCommand, killProcessTree } from '../lib/process-tree.mjs';
+import { PiRunManager, evaluateWatchdogSample, matchDaemonBuildFamilies, spawnDetachedRun, startAndWait, startBatch, startBatchAsync } from '../lib/run-manager.mjs';
+import { inspectProcessTree, isSharedDaemonCommand, killProcessTree } from '../lib/process-tree.mjs';
 import { pidAlive } from '../lib/bridge.mjs';
 
 function fixture(t,body,opts={}){
@@ -325,6 +325,113 @@ test('watchdog treats external build/daemon commands as busy_child instead of fa
   await until(() => mAdb.getRun(adbRun.runId).health === 'stalled');
   await mAdb.cancelRun(adbRun.runId);
 
+  // Hung in-tree npm/tsx test at 0% CPU must stall promptly (after tool_execution_start arrives) even when unrelated swift-frontend is active
+  let npmRunId = null;
+  let npmPolledAfterTool = false;
+  const hungNpmTree = async () => {
+    if (!npmRunId || (mNpm.getRun(npmRunId)?.toolCount || 0) < 1) {
+      return { alive: true, rootCpu: 1, descendantCpu: 1, totalCpu: 2, childCount: 1, activeChildren: [], childrenArgs: ['node'], externalBuildDaemons: [] };
+    }
+    npmPolledAfterTool = true;
+    return {
+      alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 6,
+      activeChildren: [],
+      childrenArgs: ['npm exec tsx --test test/standaloneWorkspace.test.ts', 'tail -48', 'node tsx --test'],
+      externalBuildDaemons: [{ pid: 13939, cpu: 23.5, command: 'swift-frontend' }],
+    };
+  };
+  const { m: mNpm, start: startNpm } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'n1',toolName:'bash',args:{command:'cd local-connect-web; npm run typecheck; npx tsx --test test/*.test.ts | tail -48'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: hungNpmTree, minBuildGraceSec: 600 });
+  const npmHealths = [];
+  mNpm.on('change', r => { if (npmPolledAfterTool && r.health && npmHealths.at(-1) !== r.health) npmHealths.push(r.health); });
+  const { run: npmRun } = startNpm({ role: 'implement_complex', idleTimeoutSec: 0.08 });
+  npmRunId = npmRun.runId;
+  await until(() => npmPolledAfterTool && mNpm.getRun(npmRun.runId).health === 'stalled', 2500);
+  assert(!npmHealths.includes('busy_child'), `Hung 0% CPU npm/tsx must not enter busy_child due to unrelated swift-frontend, saw: ${npmHealths.join(' -> ')}`);
+  assert.deepEqual(mNpm.getRun(npmRun.runId).processTree?.externalBuildDaemons, []);
+  await mNpm.cancelRun(npmRun.runId);
+
+  // Ordinary search command mentioning "gradle" as an argument (or non-bash tool reading build.gradle) must NEVER get Gradle buildGrace
+  let rgGradleRunId = null;
+  let rgGradlePolled = false;
+  const rgGradleTree = async () => {
+    if (!rgGradleRunId || (mRgGradle.getRun(rgGradleRunId)?.toolCount || 0) < 1) {
+      return { alive: true, rootCpu: 1, descendantCpu: 1, totalCpu: 2, childCount: 1, activeChildren: [], childrenArgs: ['rg'], externalBuildDaemons: [] };
+    }
+    rgGradlePolled = true;
+    return {
+      alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 1,
+      activeChildren: [],
+      childrenArgs: ['rg gradle src/'],
+      externalBuildDaemons: [{ pid: 99999, cpu: 145.0, command: 'GradleDaemon' }],
+    };
+  };
+  const { m: mRgGradle, start: startRgGradle } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'g1',toolName:'bash',args:{command:'rg gradle src/'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: rgGradleTree, minBuildGraceSec: 600 });
+  const rgGradleHealths = [];
+  mRgGradle.on('change', r => { if (rgGradlePolled && r.health && rgGradleHealths.at(-1) !== r.health) rgGradleHealths.push(r.health); });
+  const { run: rgGradleRun } = startRgGradle({ role: 'implement_logic', idleTimeoutSec: 0.08 });
+  rgGradleRunId = rgGradleRun.runId;
+  await until(() => rgGradlePolled && mRgGradle.getRun(rgGradleRun.runId).health === 'stalled', 2500);
+  assert(!rgGradleHealths.includes('busy_child'), `Expected rg gradle never to enter busy_child, saw: ${rgGradleHealths.join(' -> ')}`);
+  assert.deepEqual(mRgGradle.getRun(rgGradleRun.runId).processTree?.externalBuildDaemons, []);
+  await mRgGradle.cancelRun(rgGradleRun.runId);
+
+  // Disappearing daemon refreshes meta.json processTree while staying busy_child, and subsequent healthy activity clears stale processTree
+  let refreshRunId = null;
+  let refreshPoll = 0;
+  const refreshTree = async () => {
+    if (!refreshRunId || (mRefresh.getRun(refreshRunId)?.toolCount || 0) < 1) {
+      return { alive: true, rootCpu: 1, descendantCpu: 1, totalCpu: 2, childCount: 1, activeChildren: [], childrenArgs: ['sh -c ./gradlew test'], externalBuildDaemons: [] };
+    }
+    refreshPoll++;
+    return {
+      alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 2,
+      activeChildren: [],
+      childrenArgs: ['sh -c ./gradlew test'],
+      externalBuildDaemons: refreshPoll === 1 ? [{ pid: 88888, cpu: 120, command: 'GradleDaemon' }] : [],
+    };
+  };
+  const { m: mRefresh, start: startRefresh } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'rf1',toolName:'bash',args:{command:'./gradlew test'}}));
+     setTimeout(() => console.log(JSON.stringify({type:'tool_execution_end',toolCallId:'rf1',toolName:'bash',durationMs:350,isError:false})), 550);
+     setInterval(()=>{}, 1000);`,
+    { inspectTree: refreshTree, minBuildGraceSec: 5 });
+  const { run: refreshRun } = startRefresh({ role: 'implement_logic', idleTimeoutSec: 0.06 });
+  refreshRunId = refreshRun.runId;
+  await until(() => refreshPoll >= 1 && mRefresh.getRun(refreshRun.runId).processTree?.externalBuildDaemons?.length === 1, 2000);
+  await until(() => refreshPoll >= 2 && mRefresh.getRun(refreshRun.runId).health === 'busy_child' && mRefresh.getRun(refreshRun.runId).processTree?.externalBuildDaemons?.length === 0, 2000);
+  await until(() => mRefresh.getRun(refreshRun.runId).health === 'healthy' && mRefresh.getRun(refreshRun.runId).processTree === null, 2500);
+  await mRefresh.cancelRun(refreshRun.runId);
+
+  // Even with a matching active GradleDaemon, daemonGraceSec (graceSec * 2) bounds 0%-CPU buildGrace so hung clients still stall
+  let boundedRunId = null;
+  let boundedPolledAfterTool = false;
+  const boundedGradleTree = async () => {
+    if (!boundedRunId || (mBounded.getRun(boundedRunId)?.toolCount || 0) < 1) {
+      return { alive: true, rootCpu: 1, descendantCpu: 1, totalCpu: 2, childCount: 1, activeChildren: [], childrenArgs: ['sh -c ./gradlew :shared:jvmTest'], externalBuildDaemons: [] };
+    }
+    boundedPolledAfterTool = true;
+    return gradleTree();
+  };
+  const { m: mBounded, start: startBounded } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'bd1',toolName:'bash',args:{command:'./gradlew :shared:jvmTest'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: boundedGradleTree, minBuildGraceSec: 0.25 });
+  const { run: boundedRun } = startBounded({ role: 'implement_logic', idleTimeoutSec: 0.06 });
+  boundedRunId = boundedRun.runId;
+  await until(() => {
+    const r = mBounded.getRun(boundedRun.runId);
+    return boundedPolledAfterTool
+      && r.toolCount >= 1
+      && r.health === 'busy_child'
+      && r.processTree?.externalBuildDaemons?.length === 1;
+  }, 2000);
+  assert.equal(mBounded.getRun(boundedRun.runId).processTree.externalBuildDaemons[0].command, 'GradleDaemon');
+  await until(() => mBounded.getRun(boundedRun.runId).health === 'stalled', 2500);
+  await mBounded.cancelRun(boundedRun.runId);
+
   // busy_child ignores a single transient 0-CPU/0-child blip and only transitions to stalled on the 2nd consecutive idle poll (poll #5)
   const busySnap = { alive: true, rootCpu: 0.5, descendantCpu: 180, totalCpu: 180.5, childCount: 4, activeChildren: [{ pid: 1, cpu: 180, command: 'swift-frontend' }], childrenArgs: ['xcodebuild -scheme App'], externalBuildDaemons: [] };
   const emptySnap = { alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 0, activeChildren: [], childrenArgs: [], externalBuildDaemons: [] };
@@ -392,6 +499,126 @@ test('watchdog treats external build/daemon commands as busy_child instead of fa
   assert(!rgHealths.includes('busy_child'), `Expected rg ssh never to enter busy_child, saw: ${rgHealths.join(' -> ')}`);
   assert.equal(rgSawRemoteGrace, false);
   await mRg.cancelRun(rgRun.runId);
+});
+test('watchdog build family parser, external daemon sampling order, and grace windows', async () => {
+  const famIds = (...cmds) => matchDaemonBuildFamilies(cmds).map(f => f.id).sort();
+
+  // Positives: real daemon-backed build invocations across Gradle, Xcode/Swift, and Bazel
+  assert.deepEqual(famIds('./gradlew :app:assembleDebug'), ['gradle']);
+  assert.deepEqual(famIds('/opt/gradle/bin/gradle --offline build'), ['gradle']);
+  assert.deepEqual(famIds('gradlew.bat build'), ['gradle']);
+  assert.deepEqual(famIds('C:\\proj\\gradlew.bat :app:test'), ['gradle']);
+  assert.deepEqual(famIds('"C:\\proj\\gradlew.bat" :app:test'), ['gradle']);
+  assert.deepEqual(famIds('timeout 600 env JAVA_HOME=/jdk ./gradlew test > /tmp/b.log 2>&1'), ['gradle']);
+  assert.deepEqual(famIds('sh ./gradlew test'), ['gradle']);
+  assert.deepEqual(famIds('bash ./gradlew :app:test'), ['gradle']);
+  assert.deepEqual(famIds('/bin/sh /workspace/android/gradlew :shared:jvmTest'), ['gradle']);
+  assert.deepEqual(famIds('xcrun --sdk iphonesimulator xcodebuild -scheme App test'), ['apple']);
+  assert.deepEqual(famIds('"/usr/bin/swift" build -c release'), ['apple']);
+  assert.deepEqual(famIds('swift +5.10 build'), ['apple']);
+  assert.deepEqual(famIds('swift test>/tmp/test.log'), ['apple']);
+  assert.deepEqual(famIds('swift-build -c release'), ['apple']);
+  assert.deepEqual(famIds('swift-test --parallel'), ['apple']);
+  assert.deepEqual(famIds('bundle exec fastlane ios beta'), ['apple']);
+  assert.deepEqual(famIds("sh -c 'cd ios && env FOO=1 xcodebuild test'"), ['apple']);
+  assert.deepEqual(famIds('sh -c swift build -c release'), ['apple']);
+  assert.deepEqual(famIds('bazel --output_base=/tmp/b build //...'), ['bazel']);
+  assert.deepEqual(famIds('bazelisk test //...'), ['bazel']);
+
+  // Negatives: arguments mentioning build tool names, non-daemon test runners, and inspection commands
+  for (const neg of [
+    'rg gradle src/',
+    'git diff -- gradlew',
+    'grep -R "xcodebuild" scripts/',
+    'npm test -- --grep bazel',
+    'cd local-connect-web; npm run typecheck; npx tsx --test test/*.test.ts | tail -48',
+    'echo "a; ./gradlew build"',
+    'command -v gradle',
+    'xcrun --find xcodebuild',
+    'swift --version',
+    'sh -c "echo $1" _ ./gradlew',
+    'bash script.sh gradle',
+  ]) {
+    assert.deepEqual(famIds(neg), [], `Command must NOT match daemon build family: ${neg}`);
+  }
+
+  // L67-R2-03: Flattened `ps` childrenArgs for non-shell commands (e.g. `rg 'gradle|xcodebuild' src/` -> `rg gradle|xcodebuild src/`)
+  // must NOT be re-split on shell operators like `|` or `;`.
+  const flattenedRg = evaluateWatchdogSample({
+    activeToolCommands: ["rg 'gradle|xcodebuild' src/"],
+    tree: {
+      alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 1,
+      activeChildren: [],
+      childrenArgs: ['rg gradle|xcodebuild src/', 'rg foo; ./gradlew build .'],
+      externalBuildDaemons: [
+        { pid: 401, cpu: 90, command: 'swift-frontend' },
+        { pid: 402, cpu: 120, command: 'GradleDaemon' },
+      ],
+    },
+    idleSec: 400,
+    idleTimeoutSec: 300,
+    minBuildGraceSec: 600,
+  });
+  assert.equal(flattenedRg.hasBuildCommand, false);
+  assert.equal(flattenedRg.busyBuild, false);
+  assert.deepEqual(flattenedRg.matchedDaemons, []);
+
+  // L67-01: inspectProcessTree must NOT truncate externalBuildDaemons before family filtering.
+  // 4 busy Apple daemons precede a 5th GradleDaemon in ps output; Gradle must still see its GradleDaemon.
+  const mixedSnapshot = async () => ({
+    tree: [
+      { pid: 100, ppid: 1, pgid: 100, cpu: 0, command: 'pi', args: 'pi -p', fullArgs: 'pi -p' },
+      { pid: 101, ppid: 100, pgid: 100, cpu: 0, command: 'sh', args: 'sh -c ./gradlew :shared:jvmTest', fullArgs: 'sh -c ./gradlew :shared:jvmTest' },
+    ],
+    all: [
+      { pid: 100, ppid: 1, pgid: 100, cpu: 0, command: 'pi', args: 'pi -p', fullArgs: 'pi -p' },
+      { pid: 101, ppid: 100, pgid: 100, cpu: 0, command: 'sh', args: 'sh -c ./gradlew :shared:jvmTest', fullArgs: 'sh -c ./gradlew :shared:jvmTest' },
+      { pid: 201, ppid: 1, pgid: 201, cpu: 80, command: 'swift-frontend', args: '/usr/bin/swift-frontend -c', fullArgs: '/usr/bin/swift-frontend -c' },
+      { pid: 202, ppid: 1, pgid: 202, cpu: 65, command: 'swift-frontend', args: '/usr/bin/swift-frontend -c', fullArgs: '/usr/bin/swift-frontend -c' },
+      { pid: 203, ppid: 1, pgid: 203, cpu: 72, command: 'swift-frontend', args: '/usr/bin/swift-frontend -c', fullArgs: '/usr/bin/swift-frontend -c' },
+      { pid: 204, ppid: 1, pgid: 204, cpu: 45, command: 'clang', args: '/usr/bin/clang -c a.c', fullArgs: '/usr/bin/clang -c a.c' },
+      { pid: 205, ppid: 1, pgid: 205, cpu: 145, command: 'java', args: 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon', fullArgs: 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon' },
+    ],
+  });
+  const sampledTree = await inspectProcessTree(100, { _snapshotProcesses: mixedSnapshot });
+  assert.equal(sampledTree.externalBuildDaemons.length, 5, 'inspectProcessTree must retain all active candidate daemons before family filtering');
+  assert(sampledTree.externalBuildDaemons.some(d => d.command === 'GradleDaemon'));
+
+  // L67-05: Deterministic comparison of graceSec (600s) vs daemonGraceSec (1200s) on the exact sampledTree vs cross-ecosystem-only tree
+  const crossOnlyTree = {
+    ...sampledTree,
+    externalBuildDaemons: sampledTree.externalBuildDaemons.filter(d => d.command !== 'GradleDaemon'),
+  };
+  // Within ordinary graceSec (500 < 600): both Gradle runs stay busyBuild, crossOnly filters out unrelated Apple daemons
+  const crossEarly = evaluateWatchdogSample({ activeToolCommands: ['./gradlew :shared:jvmTest'], tree: crossOnlyTree, idleSec: 500, idleTimeoutSec: 300, minBuildGraceSec: 600 });
+  assert.equal(crossEarly.busyBuild, true);
+  assert.deepEqual(crossEarly.matchedDaemons, []);
+
+  // Between graceSec and daemonGraceSec (600 < 700 < 1200):
+  // - Cross-ecosystem-only tree MUST stall (busyBuild=false)
+  // - Matching GradleDaemon tree MUST stay busyBuild=true and expose only GradleDaemon
+  const crossMid = evaluateWatchdogSample({ activeToolCommands: ['./gradlew :shared:jvmTest'], tree: crossOnlyTree, idleSec: 700, idleTimeoutSec: 300, minBuildGraceSec: 600 });
+  const matchedMid = evaluateWatchdogSample({ activeToolCommands: ['./gradlew :shared:jvmTest'], tree: sampledTree, idleSec: 700, idleTimeoutSec: 300, minBuildGraceSec: 600 });
+  assert.equal(crossMid.busyBuild, false, 'Unrelated Apple daemons must NOT extend Gradle past graceSec');
+  assert.equal(crossMid.isBusy, false);
+  assert.equal(matchedMid.busyBuild, true, 'Matching GradleDaemon must extend Gradle build grace up to daemonGraceSec');
+  assert.equal(matchedMid.isBusy, true);
+  assert.deepEqual(matchedMid.matchedDaemons.map(d => d.command), ['GradleDaemon']);
+
+  // Past daemonGraceSec (1201 > 1200): even matching GradleDaemon is bounded and transitions out of busyBuild
+  const matchedLate = evaluateWatchdogSample({ activeToolCommands: ['./gradlew :shared:jvmTest'], tree: sampledTree, idleSec: 1201, idleTimeoutSec: 300, minBuildGraceSec: 600 });
+  assert.equal(matchedLate.busyBuild, false, 'Matching GradleDaemon must be bounded by daemonGraceSec');
+  assert.equal(matchedLate.isBusy, false);
+
+  // When >4 matching daemons exist in the same family, matchedDaemons is capped at 4 in CPU-descending order
+  const manyAppleTree = {
+    alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 1,
+    activeChildren: [], childrenArgs: ['xcodebuild -scheme App'],
+    externalBuildDaemons: [1, 2, 3, 4, 5, 6].map(n => ({ pid: 300 + n, cpu: 100 - n, command: 'swift-frontend' })),
+  };
+  const capped = evaluateWatchdogSample({ activeToolCommands: ['xcodebuild -scheme App'], tree: manyAppleTree, idleSec: 700, idleTimeoutSec: 300, minBuildGraceSec: 600 });
+  assert.equal(capped.matchedDaemons.length, 4);
+  assert.deepEqual(capped.matchedDaemons.map(d => d.pid), [301, 302, 303, 304]);
 });
 test('review_routine defaults to persistent sessions for resumeRunId while keeping read-only --no-mcp', async t => {
   const { dir, m } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
@@ -1581,4 +1808,227 @@ test('spawnDetachedRun surfaces bounded stderr diagnostics on startup crash, pre
   const latePid = Number(readFileSync(latePidPath, 'utf8').trim());
   await until(() => !pidAlive(latePid), 3000);
   assert.deepEqual(readdirSync(errTempDir), [], 'Temp stderr dir must be empty after detached owner exits');
+});
+test('transient network errors retry on the same primary model without downgrading to fallbackModel, preserve session & persistent effort, and abort cleanly', async t => {
+  const { createHash } = await import('node:crypto');
+
+  await t.test('mid-run ECONNRESET retries on primary model and preserves session & --persistent effort', async st => {
+    const { dir, m } = fixture(st, `
+      const fs = require('fs');
+      const args = process.argv.slice(2);
+      const model = args[args.indexOf('--model') + 1];
+      const sid = args.includes('--session-id') ? args[args.indexOf('--session-id') + 1] : null;
+      const isPersistent = args.includes('--persistent');
+      const prompt = args.at(-1);
+      const count = fs.existsSync('launches.log') ? fs.readFileSync('launches.log', 'utf8').trim().split('\\n').length : 0;
+      fs.appendFileSync('launches.log', JSON.stringify({ model, sid, isPersistent, prompt }) + '\\n');
+      console.log(JSON.stringify({ type: 'turn_start' }));
+      if (count === 0) {
+        console.log(JSON.stringify({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'a.kt' } }));
+        console.log(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't1', toolName: 'read', durationMs: 5, isError: false }));
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'Connection error.: Client network socket disconnected before secure TLS connection was established (ECONNRESET)', content: [] } }));
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: 'tool_execution_start', toolCallId: 't2', toolName: 'edit', args: { path: 'a.kt' } }));
+      console.log(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't2', toolName: 'edit', durationMs: 5, isError: false }));
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Recovered on primary 6.3' }] } }));
+      process.exit(0);
+    `, { maxTransientRetries: 2, transientRetryDelayMs: 40 });
+    m.roleRegistry.upsert({ id: 'implement_complex', model: 'openai/gpt-6.3-astra', thinking: 'medium', fallbackModel: 'grok-cli/grok-4.7', sessionMode: 'persistent' });
+    const r1 = await m.startRun({ role: 'implement_complex', cwd: dir, prompt: 'fix sync bug', thinking: 'persistent' }).completion;
+    assert.equal(r1.status, 'completed');
+    assert.equal(r1.model, 'openai/gpt-6.3-astra');
+    assert.equal(r1.thinking, 'persistent', 'Same-model transient retry must preserve persistent effort');
+    assert.equal(r1.fallbackUsed, undefined, 'ECONNRESET must NOT downgrade to fallbackModel');
+    assert.equal(r1.transientRetryCount, 1);
+    assert.equal(r1.toolCount, 2);
+    const l1 = readFileSync(join(dir, 'launches.log'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(l1.length, 2);
+    assert.equal(l1[0].model, 'openai/gpt-6.3-astra');
+    assert.equal(l1[1].model, 'openai/gpt-6.3-astra');
+    assert.equal(l1[1].sid, l1[0].sid);
+    assert.equal(l1[1].isPersistent, true);
+    assert.match(l1[1].prompt, /transient network or upstream error/i);
+    assert.match(readFileSync(r1.eventsPath, 'utf8'), /"type":"bridge_retry"/);
+  });
+
+  await t.test('turn-0 fresh persistent session keeps identical sessionId and lock across same-model retries, preserving all retry timeline entries', async st => {
+    const { dir, m } = fixture(st, `
+      const fs = require('fs');
+      const args = process.argv.slice(2);
+      const sid = args[args.indexOf('--session-id') + 1];
+      const prompt = args.at(-1);
+      const count = fs.existsSync('launches.log') ? fs.readFileSync('launches.log', 'utf8').trim().split('\\n').length : 0;
+      fs.appendFileSync('launches.log', JSON.stringify({ sid, prompt }) + '\\n');
+      console.log(JSON.stringify({ type: 'session', id: sid, cwd: process.cwd() }));
+      console.log(JSON.stringify({ type: 'turn_start' }));
+      if (count < 2) {
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'Connection error.: ECONNRESET', content: [] } }));
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Recovered on turn 0' }] } }));
+      process.exit(0);
+    `, { maxTransientRetries: 2, transientRetryDelayMs: 60 });
+    m.roleRegistry.upsert({ id: 'review_deep', model: 'openai/gpt-6.3-astra', fallbackModel: 'grok-cli/grok-4.7', sessionMode: 'persistent' });
+    const started = m.startRun({ role: 'review_deep', cwd: dir, prompt: 'initial deep review' });
+    const initialSid = started.run.sessionId;
+    assert.ok(initialSid);
+    const lockPath = join(dir, 'session-' + createHash('sha256').update(initialSid).digest('hex'));
+    await until(() => m.getRun(started.run.runId)?.retrying === true);
+    assert.equal(existsSync(lockPath), true, 'Original session lock must remain held during cooldown retry');
+    const final = await started.completion;
+    assert.equal(final.status, 'completed');
+    assert.equal(final.sessionId, initialSid, 'Same-model turn-0 retry must keep initial persistent sessionId');
+    assert.equal(final.transientRetryCount, 2);
+    assert.equal(final.fallbackUsed, undefined);
+    const retriesInTimeline = (final.timeline || []).filter(ev => ev.type === 'bridge_retry');
+    assert.equal(retriesInTimeline.length, 2, 'Both turn-0 retry attempts must remain visible in timeline');
+    const calls = readFileSync(join(dir, 'launches.log'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(calls.length, 3);
+    assert.deepEqual(calls.map(c => c.sid), [initialSid, initialSid, initialSid]);
+    assert.match(calls[1].prompt, /transient network or upstream error/i, 'Persisted turn-0 session should continue instead of duplicating initial prompt');
+    assert.equal(existsSync(lockPath), false);
+  });
+
+  await t.test('mixed auth-context fetch failed and stack-trace :429:12 ECONNRESET never downgrade to fallbackModel (both exhausted and tight-budget)', async st => {
+    for (const [label, errMsg] of [
+      ['auth-fetch', 'Authentication request failed: fetch failed'],
+      ['stack-429', 'Connection error: ECONNRESET\\n    at client.js:429:12'],
+    ]) {
+      // Exhausted retries
+      const { dir, m } = fixture(st, `
+        const fs = require('fs');
+        const args = process.argv.slice(2);
+        fs.appendFileSync('launches.log', args[args.indexOf('--model') + 1] + '\\n');
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: ${JSON.stringify(errMsg)}, content: [] } }));
+        process.exit(1);
+      `, { maxTransientRetries: 1, transientRetryDelayMs: 25 });
+      m.roleRegistry.upsert({ id: 'implement_complex', model: 'openai/gpt-6.3-astra', fallbackModel: 'grok-cli/grok-4.7', sessionMode: 'persistent' });
+      const rEx = await m.startRun({ role: 'implement_complex', cwd: dir, prompt: label }).completion;
+      assert.equal(rEx.status, 'failed');
+      assert.equal(rEx.model, 'openai/gpt-6.3-astra');
+      assert.equal(rEx.fallbackUsed, undefined, `${label} must NEVER downgrade after exhausting retries`);
+      assert.equal(rEx.transientRetryCount, 1);
+      assert.deepEqual(readFileSync(join(dir, 'launches.log'), 'utf8').trim().split('\n'), ['openai/gpt-6.3-astra', 'openai/gpt-6.3-astra']);
+
+      // Tight budget (insufficient time for retry) must ALSO not fall back
+      const { dir: dirT, m: mT } = fixture(st, `
+        const fs = require('fs');
+        const args = process.argv.slice(2);
+        fs.appendFileSync('launches.log', args[args.indexOf('--model') + 1] + '\\n');
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: ${JSON.stringify(errMsg)}, content: [] } }));
+        process.exit(1);
+      `, { maxTransientRetries: 2, transientRetryDelayMs: 600 });
+      mT.roleRegistry.upsert({ id: 'implement_complex', model: 'openai/gpt-6.3-astra', fallbackModel: 'grok-cli/grok-4.7', sessionMode: 'persistent' });
+      const rT = await mT.startRun({ role: 'implement_complex', cwd: dirT, prompt: label, hardTimeoutSec: 0.45 }).completion;
+      assert.equal(rT.status, 'failed');
+      assert.equal(rT.fallbackUsed, undefined, `${label} must NEVER downgrade when retry budget is insufficient`);
+      assert.equal(rT.transientRetryCount, 0);
+      assert.deepEqual(readFileSync(join(dirT, 'launches.log'), 'utf8').trim().split('\n'), ['openai/gpt-6.3-astra']);
+    }
+  });
+
+  await t.test('ephemeral mid-run ECONNRESET must not replay after tools already ran', async st => {
+    const { dir, m } = fixture(st, `
+      require('fs').appendFileSync('launches.log', '1\\n');
+      console.log(JSON.stringify({ type: 'tool_execution_start', toolCallId: 'ep1', toolName: 'read', args: {} }));
+      console.log(JSON.stringify({ type: 'tool_execution_end', toolCallId: 'ep1', toolName: 'read', durationMs: 2, isError: false }));
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'Connection error.: ECONNRESET', content: [] } }));
+      process.exit(1);
+    `, { maxTransientRetries: 2, transientRetryDelayMs: 20 });
+    const rEph = await m.startRun({ role: 'explore_fast', cwd: dir, prompt: 'ephemeral check' }).completion;
+    assert.equal(rEph.status, 'failed');
+    assert.equal(rEph.transientRetryCount, 0);
+    assert.equal(readFileSync(join(dir, 'launches.log'), 'utf8').trim().split('\n').length, 1);
+  });
+
+  await t.test('turn-0 503 retries primary first, preserves retry entries in timeline, then falls back after exhausting retries', async st => {
+    const { dir, m } = fixture(st, `
+      const fs = require('fs');
+      const args = process.argv.slice(2);
+      const model = args[args.indexOf('--model') + 1];
+      fs.appendFileSync('launches.log', model + '\\n');
+      if (model === 'primary/503') {
+        console.error('503: {"message":"Temporarily down"}');
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'backup ok' }] } }));
+    `, { maxTransientRetries: 2, transientRetryDelayMs: 20 });
+    m.roleRegistry.upsert({ id: 'review_routine', model: 'primary/503', fallbackModel: 'backup/ok', sessionMode: 'persistent' });
+    const r503 = await m.startRun({ role: 'review_routine', cwd: dir, prompt: 'check 503' }).completion;
+    assert.equal(r503.status, 'completed');
+    assert.equal(r503.transientRetryCount, 2);
+    assert.equal(r503.fallbackUsed, 'backup/ok');
+    assert.deepEqual(readFileSync(join(dir, 'launches.log'), 'utf8').trim().split('\n'), ['primary/503', 'primary/503', 'primary/503', 'backup/ok']);
+    assert.equal((r503.timeline || []).filter(ev => ev.type === 'bridge_retry').length, 2, 'Prior retry entries must survive subsequent turn-0 fallback');
+    assert.equal((r503.timeline || []).filter(ev => ev.type === 'bridge_fallback').length, 1);
+  });
+
+  await t.test('cancelRun, external cancel.json, and shutdown abort cooldown immediately with safe killTree(0, 0, verifyPidOwner: true)', async st => {
+    const killCalls = [];
+    const { dir, m } = fixture(st, `
+      require('fs').appendFileSync('launches.log', '1\\n');
+      console.error('Connection error.: ECONNRESET');
+      process.exit(1);
+    `, {
+      maxTransientRetries: 2,
+      transientRetryDelayMs: 10000,
+      killTree: async (pid, pgid, opts) => { killCalls.push({ pid, pgid, opts }); },
+    });
+    const job1 = m.startRun({ role: 'review_routine', cwd: dir, prompt: 'cancel during backoff' });
+    await until(() => m.getRun(job1.run.runId)?.retrying === true && m.getRun(job1.run.runId)?.transientRetryCount === 1, 3000);
+    const tCancel = Date.now();
+    const rCan = await m.cancelRun(job1.run.runId, 'Stop during backoff');
+    assert.ok(Date.now() - tCancel < 1000, 'cancelRun must abort cooldown wait immediately');
+    assert.equal(rCan.status, 'cancelled');
+    assert.equal(rCan.error, 'Stop during backoff');
+    assert.equal(killCalls.at(-1)?.pid, 0);
+    assert.equal(killCalls.at(-1)?.pgid, 0);
+    assert.equal(killCalls.at(-1)?.opts?.verifyPidOwner, true);
+    assert.equal(readFileSync(join(dir, 'launches.log'), 'utf8').trim().split('\n').length, 1);
+
+    // External cancel.json written during cooldown
+    const job2 = m.startRun({ role: 'review_routine', cwd: dir, prompt: 'external cancel' });
+    await until(() => m.getRun(job2.run.runId)?.retrying === true, 3000);
+    writeFileSync(join(dir, 'runs', job2.run.runId, 'cancel.json'), JSON.stringify({ reason: 'External cancel during backoff' }));
+    const rExt = await job2.completion;
+    assert.equal(rExt.status, 'cancelled');
+    assert.equal(rExt.error, 'External cancel during backoff');
+
+    // shutdown() during cooldown releases session lock cleanly
+    const job3 = m.startRun({ role: 'review_routine', cwd: dir, sessionId: 'shutdown-cooldown-sess', prompt: 'shutdown backoff' });
+    await until(() => m.getRun(job3.run.runId)?.retrying === true, 3000);
+    const lock3 = join(dir, 'session-' + createHash('sha256').update('shutdown-cooldown-sess').digest('hex'));
+    assert.equal(existsSync(lock3), true);
+    await m.shutdown();
+    const rShut = await job3.completion;
+    assert.equal(rShut.status, 'cancelled');
+    assert.equal(existsSync(lock3), false);
+  });
+
+  await t.test('dead owner reconciliation during cooldown clears active retrying state and releases lock', async st => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-dead-cool-'));
+    st.after(() => rmSync(dir, { recursive: true, force: true }));
+    const id = 'dead-cooldown-1';
+    const sess = 'dead-cooldown-sess';
+    const lockPath = join(dir, 'session-' + createHash('sha256').update(sess).digest('hex'));
+    writeFileSync(lockPath, JSON.stringify({ pid: 2147483647, runId: id }));
+    mkdirSync(join(dir, 'runs', id), { recursive: true });
+    writeFileSync(join(dir, 'runs', id, 'meta.json'), JSON.stringify({
+      runId: id, role: 'review_deep', status: 'running', health: 'healthy',
+      ownerPid: 2147483647, pid: 2147483646, sessionId: sess,
+      retrying: true, retryAttempt: 1, retryMaxAttempts: 2, retrySinceAt: Date.now() - 5000,
+      transientRetryCount: 1, lastRetryError: 'Connection error: ECONNRESET',
+      startedAt: Date.now() - 10000,
+    }));
+    const mDead = new PiRunManager({ stateDir: dir, autoPrune: false, killTree: async () => {} });
+    st.after(() => mDead.shutdown());
+    await mDead.waitForReconciliations();
+    const reconciled = mDead.getRun(id);
+    assert.equal(reconciled.status, 'failed');
+    assert.equal(reconciled.retrying, false, 'Dead-owner terminal state must clear active retrying flag');
+    assert.equal(reconciled.retrySinceAt, 0);
+    assert.equal(reconciled.transientRetryCount, 1);
+    assert.equal(existsSync(lockPath), false);
+  });
 });

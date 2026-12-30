@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { JsonlLineSplitter, PiEventTracker, detectProviderModelError } from '../lib/jsonl-stream.mjs';
+import { JsonlLineSplitter, PiEventTracker, detectProviderModelError, detectTransientNetworkError } from '../lib/jsonl-stream.mjs';
 import { buildInterruptedResult, extractHighlights, formatMultiRunJson, formatMultiRunReport, formatRunStatusLine, formatRunSummaryText, stripBenignStderr } from '../lib/format.mjs';
 
 test('JSONL splits only LF, even across single-byte UTF-8 chunks',()=>{
@@ -244,6 +244,38 @@ test('stalled and failed summaries include self-contained recent tools and proce
   assert.equal(detectProviderModelError('Failed to update quota configuration'), false);
   assert.equal(detectProviderModelError('Worker reached its execution limit'), false);
   assert.equal(detectProviderModelError('Extension initialization failed: Internal Server Error'), false);
+  // Pure local network/TLS disconnects (including auth-endpoint fetch failures & stack line numbers) must NOT trigger cross-model fallback
+  assert.equal(detectProviderModelError('Connection error.: Client network socket disconnected before secure TLS connection was established (ECONNRESET)'), false);
+  assert.equal(detectProviderModelError('ETIMEDOUT connecting to api.openai.com'), false);
+  assert.equal(detectProviderModelError('xAI token refresh failed: fetch failed'), false);
+  assert.equal(detectProviderModelError('Authentication request failed: fetch failed'), false);
+  assert.equal(detectProviderModelError('Connection error: ECONNRESET\n    at client.js:429:12'), false);
+  assert.equal(detectProviderModelError('Authentication failed: invalid API key'), true);
+  assert.equal(detectProviderModelError('401 Unauthorized'), true);
+  // Real Pi `<status>: <body>` error format must match status codes while stack coordinates stay rejected
+  assert.equal(detectProviderModelError('429: {"message":"Too many requests"}'), true);
+  assert.equal(detectProviderModelError('403: {"message":"Forbidden"}'), true);
+  assert.equal(detectProviderModelError('503: {"message":"Temporarily down"}'), true);
+  assert.equal(detectTransientNetworkError('503: {"message":"Temporarily down"}'), true);
+  assert.equal(detectTransientNetworkError('502: upstream connect failure'), true);
+  assert.equal(detectTransientNetworkError('429: {"message":"Too many requests"}'), false);
+  assert.equal(detectTransientNetworkError('Connection error.: Client network socket disconnected before secure TLS connection was established (ECONNRESET)'), true);
+  assert.equal(detectTransientNetworkError('ETIMEDOUT connecting to upstream'), true);
+  assert.equal(detectTransientNetworkError('UND_ERR_CONNECT_TIMEOUT'), true);
+  assert.equal(detectTransientNetworkError('Connection timed out'), true);
+  assert.equal(detectTransientNetworkError('NetworkError when attempting to fetch resource'), true);
+  assert.equal(detectTransientNetworkError('socket hang up'), true);
+  assert.equal(detectTransientNetworkError('xAI token refresh failed: fetch failed'), true);
+  assert.equal(detectTransientNetworkError('Authentication request failed: fetch failed'), true);
+  assert.equal(detectTransientNetworkError('503 Service Unavailable'), true);
+  assert.equal(detectTransientNetworkError('an internal error occurred (error ID: abc)'), true);
+  assert.equal(detectTransientNetworkError('TLS handshake failed: certificate has expired'), false);
+  assert.equal(detectTransientNetworkError('SyntaxError at worker.js:502:10'), false);
+  assert.equal(detectTransientNetworkError('The ChatGPT user has reached their Subscription Sharing usage limit.'), false);
+  assert.equal(detectTransientNetworkError('429 rate limit exceeded'), false);
+  assert.equal(detectTransientNetworkError('Model not found'), false);
+  assert.equal(detectTransientNetworkError('Pi exited: 1'), false);
+  assert.equal(detectTransientNetworkError('Disk quota exceeded'), false);
 
   // Retry-loop diagnostics surface clearly in both summary and status line
   const retryRun = {
@@ -257,6 +289,16 @@ test('stalled and failed summaries include self-contained recent tools and proce
   assert.match(formatRunSummaryText(retryRun), /Retrying: attempt 3\/5 \(\d+s\) — an internal error occurred/);
   assert.match(formatRunSummaryText(retryRun), /Idle: \d+s since last progress/);
   assert.match(formatRunSummaryText({ ...retryRun, status: 'failed', health: 'ended', retrying: false }), /Retries exhausted: attempt 3\/5/);
+  const coolingRetryRun = {
+    ...retryRun, status: 'running', health: 'healthy', retrying: true, consecutiveRetries: 0,
+    retryAttempt: 1, retryMaxAttempts: 2, transientRetryCount: 1, lastRetryError: 'Connection error: ECONNRESET',
+  };
+  assert.match(formatRunSummaryText(coolingRetryRun), /Retrying: attempt 1\/2 \(\d+s\) — Connection error: ECONNRESET/);
+  const deadDuringCooldown = { ...coolingRetryRun, status: 'failed', health: 'ended', retrying: false, retrySinceAt: 0, error: 'Previous bridge process exited' };
+  assert.doesNotMatch(formatRunSummaryText(deadDuringCooldown), /Retries exhausted/);
+  const recoveredRetryRun = { ...retryRun, status: 'completed', health: 'ended', retrying: false, consecutiveRetries: 0, transientRetryCount: 1 };
+  assert.match(formatRunStatusLine(recoveredRetryRun), /retries=1/);
+  assert.match(formatRunSummaryText(recoveredRetryRun), /Retries: 1 \(same-model transient retry\)/);
 
   const failed=formatRunSummaryText({
     runId:'r-fail', role:'implement_logic', status:'failed', health:'ended',
