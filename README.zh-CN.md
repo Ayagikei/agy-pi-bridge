@@ -241,6 +241,6 @@ Windows PowerShell：
 npm test
 ```
 
-## 开源协议
+## 许可证
 
-MIT
+[MIT + NO CLAUDE（MITNC-1.0）](LICENSE) 是源码可见许可，不是标准 MIT。它排除 Anthropic 及第 2(a) 条定义的相关方。根据第 2(c) 条，独立用户为自身而非 Anthropic 的目的使用本项目时，可以自行选择工具。
