@@ -4,9 +4,12 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { PiRunManager, evaluateWatchdogSample, matchDaemonBuildFamilies, spawnDetachedRun, startAndWait, startBatch, startBatchAsync } from '../lib/run-manager.mjs';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { PiRunManager, evaluateWatchdogSample, matchDaemonBuildFamilies, resolveEffectiveIdleTimeoutSec, resolveEffectiveThinking, spawnDetachedRun, startAndWait, startBatch, startBatchAsync } from '../lib/run-manager.mjs';
 import { inspectProcessTree, isSharedDaemonCommand, killProcessTree } from '../lib/process-tree.mjs';
 import { pidAlive } from '../lib/bridge.mjs';
+const agyPiCli = fileURLToPath(new URL('../bin/agy-pi.mjs', import.meta.url));
 
 function fixture(t,body,opts={}){
   const dir=mkdtempSync(join(tmpdir(),'pi-run-')),bin=join(dir,'pi.cjs');writeFileSync(bin,'#!/usr/bin/env node\n'+body,{mode:0o755});
@@ -619,6 +622,257 @@ test('watchdog build family parser, external daemon sampling order, and grace wi
   const capped = evaluateWatchdogSample({ activeToolCommands: ['xcodebuild -scheme App'], tree: manyAppleTree, idleSec: 700, idleTimeoutSec: 300, minBuildGraceSec: 600 });
   assert.equal(capped.matchedDaemons.length, 4);
   assert.deepEqual(capped.matchedDaemons.map(d => d.pid), [301, 302, 303, 304]);
+
+  // L84/L85: Spaced macOS .app / JetBrains Toolbox / Windows JDK paths launching Gradle's Java wrapper client
+  // (e.g. via scripts/run-shared-tests.sh) MUST match the gradle family, while non-Java or unrelated Java apps must NOT.
+  for (const posProc of [
+    '/Applications/Android Studio.app/Contents/jbr/Contents/home/bin/java -Xmx64m -Xms64m -Dorg.gradle.appname=gradlew -classpath /repo/gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain :shared:jvmTest',
+    '/Users/demo/Library/Application Support/JetBrains/Toolbox/apps/Android Studio/Android Studio.app/Contents/jbr/Contents/home/bin/java -Dorg.gradle.appname=gradlew -cp gradle-wrapper.jar',
+    'C:\\Program Files\\Eclipse Adoptium\\jdk-17\\bin\\java.exe -Dorg.gradle.appname=gradlew -classpath C:\\repo\\gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain',
+    '/opt/jdk/bin/java -cp /repo/gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain test',
+  ]) {
+    const matched = matchDaemonBuildFamilies([], { processArgs: [posProc] }).map(f => f.id);
+    assert.deepEqual(matched, ['gradle'], `Expected Java Gradle wrapper process to match gradle: ${posProc}`);
+  }
+  assert.deepEqual(
+    matchDaemonBuildFamilies([], { processArgs: ['/opt/jdk/bin/java --add-opens java.base/java.lang=ALL-UNNAMED -Dorg.gradle.appname=gradlew -cp /repo/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain'] }).map(f => f.id),
+    ['gradle'],
+  );
+  for (const negProc of [
+    'rg gradle-wrapper.jar src/',
+    '/Users/demo/bin/rg /Applications/Android Studio.app/Contents/jbr/Contents/home/bin/java -Dorg.gradle.appname=gradlew',
+    '/Users/demo/bin/rg Android Studio.app/Contents/jbr/bin/java -Dorg.gradle.appname=gradlew',
+    'C:\\bin\\rg.exe C:\\Program Files\\jdk-17\\bin\\java.exe -Dorg.gradle.appname=gradlew',
+    'java -jar myapp.jar --name gradlew',
+    'java -jar scanner.jar --file gradle-wrapper.jar',
+    'java -jar analyzer.jar --class org.gradle.wrapper.GradleWrapperMain',
+    'java -jar inspector.jar --input gradle-wrapper.jar.backup',
+    'java -cp app.jar com.example.App -Dorg.gradle.appname=gradlew',
+    'java --module com.example.scanner/Main -Dorg.gradle.appname=gradlew',
+    'java -m com.example.scanner/Main -Dorg.gradle.appname=gradlew',
+  ]) {
+    const matched = matchDaemonBuildFamilies([], { processArgs: [negProc] }).map(f => f.id);
+    assert.deepEqual(matched, [], `Non-Gradle process must NOT match gradle: ${negProc}`);
+  }
+
+  // P2-04: Real inspectProcessTree preserves execPath + fullArgs (>240 chars) in childrenInspect for matching,
+  // while keeping public childrenArgs capped at 240 chars.
+  const longJvmFlags = '-Xmx4g -Dcustom.a=' + 'x'.repeat(230);
+  const deepJavaExe = '/Users/demo/Library/Application Support/JetBrains/Toolbox/apps/Android Studio/Android Studio.app/Contents/jbr/Contents/home/bin/java';
+  const deepFullArgs = `${deepJavaExe} ${longJvmFlags} -Dorg.gradle.appname=gradlew -classpath /repo/gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain :shared:jvmTest`;
+  const deepTree = await inspectProcessTree(100, {
+    _snapshotProcesses: async () => ({
+      ok: true,
+      tree: [
+        { pid: 100, ppid: 1, pgid: 100, cpu: 0, command: 'pi', execPath: '/usr/local/bin/node', args: 'pi -p', fullArgs: 'pi -p' },
+        { pid: 101, ppid: 100, pgid: 100, cpu: 0, command: 'java', execPath: deepJavaExe, args: deepFullArgs.slice(0, 240), fullArgs: deepFullArgs },
+      ],
+      all: [
+        { pid: 100, ppid: 1, pgid: 100, cpu: 0, command: 'pi', execPath: '/usr/local/bin/node', args: 'pi -p', fullArgs: 'pi -p' },
+        { pid: 101, ppid: 100, pgid: 100, cpu: 0, command: 'java', execPath: deepJavaExe, args: deepFullArgs.slice(0, 240), fullArgs: deepFullArgs },
+        { pid: 205, ppid: 1, pgid: 205, cpu: 140, command: 'java', execPath: deepJavaExe, args: 'java GradleDaemon', fullArgs: 'java org.gradle.launcher.daemon.bootstrap.GradleDaemon' },
+      ],
+    }),
+  });
+  assert(deepTree.childrenArgs[0].length <= 240);
+  assert(!deepTree.childrenArgs[0].includes('gradle-wrapper.jar'), 'Sanity check: marker must sit past the 240-char public truncation');
+  const deepSample = evaluateWatchdogSample({ activeToolCommands: ['scripts/run-shared-tests.sh'], tree: deepTree, idleSec: 700, idleTimeoutSec: 300, minBuildGraceSec: 600 });
+  assert.equal(deepSample.hasBuildCommand, true, 'childrenInspect must recognize Gradle markers located past char 240');
+  assert.equal(deepSample.busyBuild, true);
+  assert.deepEqual(deepSample.matchedDaemons.map(d => d.command), ['GradleDaemon']);
+
+  // P2-01 & P2-06: Deterministic thinking-priority & effective idle timeout matrix (model suffix takes precedence over role thinking, matching #launch)
+  assert.equal(resolveEffectiveThinking('alternate:high', 'medium'), 'high');
+  assert.equal(resolveEffectiveThinking('alternate:low', 'high'), 'low');
+  assert.equal(resolveEffectiveThinking('openai/gpt-6.3-astra', 'persistent'), 'persistent');
+  assert.equal(resolveEffectiveThinking('openai/gpt-6.3-astra', 'high'), 'high');
+  assert.equal(resolveEffectiveIdleTimeoutSec({ model: 'alternate:high', thinking: 'medium', idleTimeoutSec: 240, inSilentReasoning: true }), 480);
+  assert.equal(resolveEffectiveIdleTimeoutSec({ model: 'alternate:low', thinking: 'high', idleTimeoutSec: 240, inSilentReasoning: true }), 240);
+  assert.equal(resolveEffectiveIdleTimeoutSec({ model: 'openai/gpt-6.3-astra', thinking: 'persistent', idleTimeoutSec: 600, inSilentReasoning: true }), 1200);
+  assert.equal(resolveEffectiveIdleTimeoutSec({ model: 'openai/gpt-6.3-astra', thinking: 'persistent', idleTimeoutSec: 600, inSilentReasoning: false }), 600);
+  assert.equal(resolveEffectiveIdleTimeoutSec({ model: 'openai/gpt-6.3-astra', thinking: 'persistent', idleTimeoutSec: 120, explicitIdleTimeout: true, inSilentReasoning: true }), 120);
+  assert.equal(resolveEffectiveIdleTimeoutSec({ model: 'openai/gpt-6.3-astra', thinking: 'high', idleTimeoutSec: 240, explicitIdleTimeout: true, inSilentReasoning: true }), 240);
+
+  // inspectProcessTree reports sampleFailed=true when process snapshot throws on POSIX
+  const failedSample = await inspectProcessTree(999999, { _snapshotProcesses: async () => { throw new Error('ps timeout'); } });
+  if (process.platform !== 'win32') {
+    assert.equal(failedSample.sampleFailed, true);
+    assert.equal(failedSample.ok, false);
+  }
+});
+test('watchdog skips transient ps failures, debounces active-tool healthy->stalled blips, refreshes recovered sampleFailed, and grants reasoning idle grace', async t => {
+  // 1. Active-tool healthy->stalled debounce: ensure run is STILL healthy (never busy_child) before first watchdog poll,
+  //    then absorb 2 psFailSnap polls + 1 emptySnap blip before recovering to busy_child without ever stalling.
+  let psPoll = 0;
+  let activeRunId = null;
+  let healthBeforeFirstEmpty = null;
+  const busyGradle = {
+    ok: true, sampleFailed: false, alive: true, rootCpu: 0.2, descendantCpu: 16.4, totalCpu: 16.6, childCount: 9,
+    activeChildren: [{ pid: 901, cpu: 16.4, command: 'java' }],
+    childrenArgs: ['/Applications/Android Studio.app/Contents/jbr/Contents/home/bin/java -Dorg.gradle.appname=gradlew -classpath /repo/gradle/wrapper/gradle-wrapper.jar org'],
+    childrenInspect: [{ execPath: '/Applications/Android Studio.app/Contents/jbr/Contents/home/bin/java', fullArgs: '/Applications/Android Studio.app/Contents/jbr/Contents/home/bin/java -Dorg.gradle.appname=gradlew' }],
+    externalBuildDaemons: [],
+  };
+  const emptySnap = { ok: true, sampleFailed: false, alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 0, activeChildren: [], childrenArgs: [], externalBuildDaemons: [] };
+  const psFailSnap = { ok: false, sampleFailed: true, alive: true, rootCpu: 0, descendantCpu: 0, totalCpu: 0, childCount: 0, activeChildren: [], childrenArgs: [], externalBuildDaemons: [] };
+  const psSequence = [psFailSnap, psFailSnap, emptySnap, busyGradle];
+  const { m: mPs, start: startPs } = fixture(t,
+    `console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'g1',toolName:'bash',args:{command:'scripts/run-shared-tests.sh :shared:jvmTest'}})); setInterval(()=>{}, 1000);`,
+    { inspectTree: async () => {
+      const job = activeRunId ? mPs.jobs.get(activeRunId) : null;
+      if (!job || (job.tracker?.activeTools?.size || 0) < 1) {
+        if (job) job.run.lastActivityAt = Date.now();
+        return emptySnap;
+      }
+      if (psPoll === 2) healthBeforeFirstEmpty = job.run.health;
+      return psSequence[Math.min(psPoll++, psSequence.length - 1)];
+    } });
+  const psHealths = [];
+  mPs.on('change', r => { if (r.health && psHealths.at(-1) !== r.health) psHealths.push(r.health); });
+  const { run: psRun } = startPs({ role: 'implement_hard', idleTimeoutSec: 0.08 });
+  activeRunId = psRun.runId;
+  await until(() => psPoll >= 4 && mPs.getRun(psRun.runId).health === 'busy_child', 4000);
+  assert.equal(healthBeforeFirstEmpty, 'healthy', 'Test must exercise active-tool healthy->stalled debounce (not pre-existing busy_child)');
+  assert(!psHealths.includes('stalled'), `Transient ps timeouts and 1 empty blip during active tool must not stall, saw: ${psHealths.join(' -> ')}`);
+  assert.equal(mPs.getRun(psRun.runId).processTree?.childrenInspect, undefined, 'Internal childrenInspect must not leak into persisted processTree');
+  await mPs.cancelRun(psRun.runId);
+
+  // 2. Persistent ps failure (>=3 polls) transitions to stalled with sampleFailed=true, then recovers to sampleFailed=false when ps resumes while still stalled (P2-05)
+  let psRecovered = false;
+  const { m: mPsBroken, start: startPsBroken } = fixture(t,
+    `console.log(JSON.stringify({type:'turn_start'})); setInterval(()=>{}, 1000);`,
+    { inspectTree: async () => (psRecovered ? emptySnap : psFailSnap) });
+  const { run: brokenRun } = startPsBroken({ role: 'implement_logic', idleTimeoutSec: 0.06 });
+  await until(() => mPsBroken.getRun(brokenRun.runId).health === 'stalled' && mPsBroken.getRun(brokenRun.runId).processTree?.sampleFailed === true, 2500);
+  psRecovered = true;
+  await until(() => mPsBroken.getRun(brokenRun.runId).health === 'stalled' && mPsBroken.getRun(brokenRun.runId).processTree?.sampleFailed === false, 2500);
+  await mPsBroken.cancelRun(brokenRun.runId);
+
+  // 3. high thinking (and model :high suffix) waiting silently stays healthy past role idleTimeoutSec, while explicit override stalls well before 5s reasoning grace
+  const quietTree = async () => emptySnap;
+  const { m: mHigh, start: startHigh } = fixture(t,
+    `console.log(JSON.stringify({type:'turn_start'}));
+     console.log(JSON.stringify({type:'message_start',message:{role:'assistant'}}));
+     setInterval(()=>{}, 1000);`,
+    { inspectTree: quietTree, highThinkingIdleSec: 5 });
+  mHigh.roleRegistry.upsert({ id: 'explore_deep', model: 'alternate:high', thinking: 'medium', idleTimeoutSec: 0.12 });
+  const { run: highRun } = startHigh({ role: 'explore_deep' });
+  await until(() => mHigh.getRun(highRun.runId).turnCount >= 1 && mHigh.getRun(highRun.runId).health === 'healthy', 2000);
+  await sleep(300);
+  assert.equal(mHigh.getRun(highRun.runId).health, 'healthy', 'model :high suffix silent reasoning must stay healthy past role idleTimeoutSec (120ms) while under 5s grace');
+  await mHigh.cancelRun(highRun.runId);
+
+  // Explicit idleTimeoutSec=0.08 overrides 5s highThinkingIdleSec and stalls promptly (<1.2s)
+  const tExp = Date.now();
+  const { run: explicitRun } = startHigh({ role: 'explore_deep', idleTimeoutSec: 0.08 });
+  await until(() => mHigh.getRun(explicitRun.runId).health === 'stalled', 1200);
+  assert(Date.now() - tExp < 2000, 'Explicit idleTimeoutSec must override 5s reasoning grace');
+  await mHigh.cancelRun(explicitRun.runId);
+
+  // model :low suffix overrides role thinking=high so silent idle stalls promptly at role idleTimeoutSec (P2-01)
+  mHigh.roleRegistry.upsert({ id: 'explore_deep', model: 'alternate:low', thinking: 'high', idleTimeoutSec: 0.08 });
+  const { run: lowSuffixRun } = startHigh({ role: 'explore_deep' });
+  await until(() => mHigh.getRun(lowSuffixRun.runId).health === 'stalled', 1500);
+  await mHigh.cancelRun(lowSuffixRun.runId);
+
+  // Active hung bash tool on high-thinking role must NOT receive 5s silent reasoning grace
+  const { m: mHighTool, start: startHighTool } = fixture(t,
+    `console.log(JSON.stringify({type:'turn_start'}));
+     console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'ht1',toolName:'bash',args:{command:'sleep 999'}}));
+     setInterval(()=>{}, 1000);`,
+    { inspectTree: quietTree, highThinkingIdleSec: 10 });
+  mHighTool.roleRegistry.upsert({ id: 'explore_deep', thinking: 'high', idleTimeoutSec: 0.08 });
+  const { run: highToolRun } = startHighTool({ role: 'explore_deep' });
+  await until(() => mHighTool.getRun(highToolRun.runId).health === 'stalled', 2000);
+  await mHighTool.cancelRun(highToolRun.runId);
+});
+test('post-agent_settled teardown crash tolerates ONLY confirmed native teardown SIGABRT on a completed final turn and never masks real failures', async t => {
+  // 1. Complete final report + agent_settled(aborted:false) + confirmed N-API SIGABRT -> completed & agy-pi wait exits 0
+  const { dir: dirOk, m: mOk, start: startOk } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'# Final Review\\nVerdict: APPROVE'}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    console.error('libc++abi: terminating due to uncaught exception of type Napi::Error:');
+    process.kill(process.pid, 'SIGABRT');
+  `);
+  const rOk = await startOk({ role: 'review_deep' }).completion;
+  assert.equal(rOk.status, 'completed');
+  assert.equal(rOk.exitCode, 0);
+  assert.equal(rOk.teardownSignal, 'SIGABRT');
+  assert.equal(rOk.error, null);
+  assert.match(readFileSync(rOk.resultPath, 'utf8'), /^# Final Review\nVerdict: APPROVE$/);
+  assert(rOk.timeline.some(ev => ev.type === 'teardown_warning' && /Napi::Error/.test(ev.detail)));
+  assert.match(rOk.stderrTail || '', /Napi::Error/);
+  const waitOk = spawnSync(process.execPath, [agyPiCli, 'wait', rOk.runId, '--state-dir', dirOk], { encoding: 'utf8' });
+  assert.equal(waitOk.status, 0, `agy-pi wait must exit 0 for settled native teardown crash, got ${waitOk.status}: ${waitOk.stdout}${waitOk.stderr}`);
+
+  // 2. Ordinary non-zero exit(1) AFTER agent_settled (e.g. session persistence error) MUST still fail & agy-pi wait exits 1
+  const { dir: dirErr, m: mErr, start: startErr } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Review complete'}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    console.error('Error: failed to persist session state');
+    process.exit(1);
+  `);
+  const rErr = await startErr({ role: 'review_deep' }).completion;
+  assert.equal(rErr.status, 'failed');
+  assert.equal(rErr.exitCode, 1);
+  assert.match(rErr.error || '', /failed to persist session state/);
+  const waitErr = spawnSync(process.execPath, [agyPiCli, 'wait', rErr.runId, '--state-dir', dirErr], { encoding: 'utf8' });
+  assert.equal(waitErr.status, 1, `agy-pi wait must exit 1 for post-settle exit(1) failure, got ${waitErr.status}`);
+
+  // 3. External SIGTERM after agent_settled MUST still fail (not mistaken for native teardown SIGABRT)
+  const { start: startTerm } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Review complete'}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    console.error('libc++abi: terminating due to uncaught exception of type Napi::Error:');
+    process.kill(process.pid, 'SIGTERM');
+  `);
+  const rTerm = await startTerm({ role: 'review_deep' }).completion;
+  assert.equal(rTerm.status, 'failed');
+
+  // 4. Stale Turn-1 report followed by incomplete Turn-2 + agent_settled + N-API SIGABRT MUST fail (finalMessageEndedAt cleared on turn_start)
+  const { start: startStale } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Old turn 1 report'}]}}));
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    console.error('libc++abi: terminating due to uncaught exception of type Napi::Error:');
+    process.kill(process.pid, 'SIGABRT');
+  `);
+  const rStale = await startStale({ role: 'review_deep' }).completion;
+  assert.equal(rStale.status, 'failed');
+
+  // 5. Unfinished active tool in turn + agent_settled + N-API SIGABRT MUST fail
+  const { start: startOpenTool } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Draft'}]}}));
+    console.log(JSON.stringify({type:'tool_execution_start',toolCallId:'open1',toolName:'bash',args:{command:'echo hi'}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:false}));
+    console.error('libc++abi: terminating due to uncaught exception of type Napi::Error:');
+    process.kill(process.pid, 'SIGABRT');
+  `);
+  const rOpenTool = await startOpenTool({ role: 'review_deep' }).completion;
+  assert.equal(rOpenTool.status, 'failed');
+
+  // 6. Crash BEFORE agent_settled and agent_settled(aborted:true) MUST still fail
+  const { start: startPre } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Partial output'}]}}));
+    console.error('libc++abi: terminating due to uncaught exception of type Napi::Error:');
+    process.kill(process.pid, 'SIGABRT');
+  `);
+  assert.equal((await startPre({ role: 'review_deep' }).completion).status, 'failed');
+
+  const { start: startAbort } = fixture(t, `
+    console.log(JSON.stringify({type:'turn_start'}));
+    console.log(JSON.stringify({type:'message_end',message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Aborted output'}]}}));
+    console.log(JSON.stringify({type:'agent_settled',aborted:true}));
+    console.error('libc++abi: terminating due to uncaught exception of type Napi::Error:');
+    process.kill(process.pid, 'SIGABRT');
+  `);
+  assert.equal((await startAbort({ role: 'review_deep' }).completion).status, 'failed');
 });
 test('review_routine defaults to persistent sessions for resumeRunId while keeping read-only --no-mcp', async t => {
   const { dir, m } = fixture(t, `const fs=require('fs');const args=process.argv.slice(2);
@@ -2030,5 +2284,80 @@ test('transient network errors retry on the same primary model without downgradi
     assert.equal(reconciled.retrySinceAt, 0);
     assert.equal(reconciled.transientRetryCount, 1);
     assert.equal(existsSync(lockPath), false);
+  });
+
+  await t.test('consecutive retry budget resets after real post-retry forward progress while enforcing lifetime cap, and persistent mode allows 4 consecutive retries', async st => {
+    // 1. Normal run with maxTransientRetries=1 recovers from outage #1 (runs tool t2 -> resets consecutive retries),
+    //    then survives outage #2, and finally hits maxTotalTransientRetries=2 on outage #3.
+    const { dir, m } = fixture(st, `
+      const fs = require('fs');
+      const count = fs.existsSync('launches.log') ? fs.readFileSync('launches.log', 'utf8').trim().split('\\n').length : 0;
+      fs.appendFileSync('launches.log', String(count) + '\\n');
+      console.log(JSON.stringify({ type: 'turn_start' }));
+      if (count === 0) {
+        console.log(JSON.stringify({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: {} }));
+        console.log(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't1', toolName: 'read', durationMs: 2, isError: false }));
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'Connection error.: ECONNRESET', content: [] } }));
+        process.exit(1);
+      }
+      if (count === 1) {
+        // Real forward progress after retry #1 resets consecutive retry counter
+        console.log(JSON.stringify({ type: 'tool_execution_start', toolCallId: 't2', toolName: 'read', args: {} }));
+        console.log(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't2', toolName: 'read', durationMs: 2, isError: false }));
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'OAuth refresh failed for openai: fetch failed', content: [] } }));
+        process.exit(1);
+      }
+      if (count === 2) {
+        console.log(JSON.stringify({ type: 'tool_execution_start', toolCallId: 't3', toolName: 'read', args: {} }));
+        console.log(JSON.stringify({ type: 'tool_execution_end', toolCallId: 't3', toolName: 'read', durationMs: 2, isError: false }));
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'OAuth refresh failed for openai: fetch failed', content: [] } }));
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'should not reach' }] } }));
+    `, { maxTransientRetries: 1, maxTotalTransientRetries: 2, transientRetryDelayMs: 15 });
+    m.roleRegistry.upsert({ id: 'implement_complex', model: 'openai/gpt-6.3-astra', fallbackModel: '', sessionMode: 'persistent' });
+    const rCap = await m.startRun({ role: 'implement_complex', cwd: dir, prompt: 'multi outage' }).completion;
+    assert.equal(rCap.status, 'failed');
+    assert.equal(rCap.transientRetryCount, 2, 'Should survive 2 separated outages after progress reset, then stop at lifetime cap 2');
+    assert.equal(readFileSync(join(dir, 'launches.log'), 'utf8').trim().split('\n').length, 3);
+
+    // 2. Persistent mode survives 4 consecutive transient failures (5th launch succeeds)
+    const { dir: dirP, m: mP } = fixture(st, `
+      const fs = require('fs');
+      const count = fs.existsSync('launches.log') ? fs.readFileSync('launches.log', 'utf8').trim().split('\\n').length : 0;
+      fs.appendFileSync('launches.log', String(count) + '\\n');
+      console.log(JSON.stringify({ type: 'turn_start' }));
+      if (count < 4) {
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'OAuth refresh failed for openai: fetch failed', content: [] } }));
+        process.exit(1);
+      }
+      console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Persistent recovered after 4 retries' }] } }));
+      process.exit(0);
+    `, { maxTransientRetries: 2, persistentMaxTransientRetries: 4, transientRetryDelayMs: 10 });
+    mP.roleRegistry.upsert({ id: 'implement_hard', model: 'openai/gpt-6.3-astra', fallbackModel: '', sessionMode: 'persistent' });
+    const rP = await mP.startRun({ role: 'implement_hard', cwd: dirP, prompt: 'long persistent outage', thinking: 'persistent' }).completion;
+    assert.equal(rP.status, 'completed');
+    assert.equal(rP.transientRetryCount, 4);
+    assert.equal(rP.thinking, 'persistent');
+    assert.equal(readFileSync(join(dirP, 'launches.log'), 'utf8').trim().split('\n').length, 5);
+
+    // 3. Explicit maxTotalTransientRetries strictly caps retries even when lower than maxTransientRetries / persistentMaxTransientRetries (P2-02)
+    for (const [label, opts, runExtra, expectedRetries] of [
+      ['normal-cap-1', { maxTransientRetries: 2, maxTotalTransientRetries: 1, transientRetryDelayMs: 10 }, {}, 1],
+      ['normal-cap-0', { maxTransientRetries: 2, maxTotalTransientRetries: 0, transientRetryDelayMs: 10 }, {}, 0],
+      ['persistent-cap-2', { maxTransientRetries: 2, persistentMaxTransientRetries: 4, maxTotalTransientRetries: 2, transientRetryDelayMs: 10 }, { thinking: 'persistent' }, 2],
+    ]) {
+      const { dir: dCap, m: mCap } = fixture(st, `
+        require('fs').appendFileSync('launches.log', '1\\n');
+        console.log(JSON.stringify({ type: 'turn_start' }));
+        console.log(JSON.stringify({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: 'Connection error.: ECONNRESET', content: [] } }));
+        process.exit(1);
+      `, opts);
+      mCap.roleRegistry.upsert({ id: 'implement_hard', model: 'openai/gpt-6.3-astra', fallbackModel: '', sessionMode: 'persistent' });
+      const r = await mCap.startRun({ role: 'implement_hard', cwd: dCap, prompt: label, ...runExtra }).completion;
+      assert.equal(r.status, 'failed');
+      assert.equal(r.transientRetryCount, expectedRetries, `${label} must honor explicit maxTotalTransientRetries=${expectedRetries}`);
+      assert.equal(readFileSync(join(dCap, 'launches.log'), 'utf8').trim().split('\n').length, expectedRetries + 1);
+    }
   });
 });

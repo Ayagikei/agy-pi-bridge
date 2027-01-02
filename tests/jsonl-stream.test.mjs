@@ -234,6 +234,20 @@ test('stalled and failed summaries include self-contained recent tools and proce
   assert.match(formatRunSummaryText(sshStalledRun), /ProcessTree: alive=true, totalCpu=0\.0%, children=5, waiting=\[ssh\]/);
   assert.match(formatRunStatusLine(sshStalledRun), /children=5 cpu=0\.0% \[ssh\]/);
 
+  // Failed process sampling must NOT report bogus 0.0% CPU / children=0
+  const sampleFailedRun = {
+    runId: 'r-ps-fail', role: 'implement_hard', model: 'test/m', status: 'running', health: 'stalled',
+    startedAt: Date.now() - 400000, lastActivityAt: Date.now() - 365000,
+    resultPath: '/a/r.md', eventsPath: '/a/e.jsonl',
+    processTree: { ok: false, sampleFailed: true, alive: true, totalCpu: 0, childCount: 0, activeChildren: [], childrenArgs: [], externalBuildDaemons: [] },
+  };
+  const sampleFailedSummary = formatRunSummaryText(sampleFailedRun);
+  assert.match(sampleFailedSummary, /ProcessTree: alive=true, process sampling unavailable/);
+  assert(!sampleFailedSummary.includes('totalCpu=0.0%'), 'Failed sample summary must not fabricate totalCpu=0.0%');
+  const sampleFailedLine = formatRunStatusLine(sampleFailedRun);
+  assert.match(sampleFailedLine, /process-sampling=unavailable/);
+  assert(!sampleFailedLine.includes('children=0 cpu=0.0%'), 'Failed sample status line must not fabricate children=0 cpu=0.0%');
+
   // Provider/quota error matcher covers Subscription Sharing usage limit, discontinued models, and internal errors without matching normal exit errors
   assert.equal(detectProviderModelError('The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead.'), true);
   assert.equal(detectProviderModelError('This model is no longer available for your account. Please switch to a different model.'), true);
